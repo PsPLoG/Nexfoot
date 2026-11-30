@@ -4,6 +4,44 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Encode one message or one SysEx fragment for the central link. A
+ * continuation starts with data directly after the BLE header. */
+static inline uint16_t md400_ble_encode_fragment(const uint8_t *in,
+        uint16_t length, uint8_t *out, uint16_t capacity,
+        uint8_t *sysex, uint16_t *consumed)
+{
+    uint16_t i = 0, n = 1;
+    uint8_t b, stamp, count;
+
+    *consumed = 0;
+    if (!length || capacity < 3) return 0;
+    out[0] = 0x80;
+    if (!*sysex && in[0] != 0xf0) {
+        b = in[0];
+        count = 1;
+        if (b >= 0x80 && b < 0xf0) count = ((b & 0xe0) == 0xc0) ? 2 : 3;
+        if (b == 0xf1 || b == 0xf3) count = 2;
+        if (b == 0xf2) count = 3;
+        if (count > length || count + 2 > capacity) return 0;
+        out[n++] = 0x80;
+        memcpy(out + n, in, count);
+        *consumed = count;
+        return n + count;
+    }
+    while (i < length) {
+        b = in[i];
+        stamp = b >= 0x80;
+        if (n + 1 + stamp > capacity) break;
+        if (stamp) out[n++] = 0x80;
+        out[n++] = b;
+        i++;
+        if (b == 0xf7) break;
+    }
+    *sysex = in[i - 1] != 0xf7;
+    *consumed = i;
+    return n;
+}
+
 typedef struct {
     uint8_t running;
     uint8_t message[3];

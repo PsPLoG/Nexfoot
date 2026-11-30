@@ -55,6 +55,8 @@
 static int md400_gt_ble_rx_tap(const u8 *data, u16 len);
 static void md400_gt_pump(void);
 static void md400_gt_card_values_push(void);
+static int md400_gt_send_connected(const u8 *msg, u8 len);
+static void md400_gt_watch_mark_dirty(void);
 #endif
 static void md400_gt_cache_store(u8 param, u8 raw, u8 apply_ui);
 
@@ -1876,6 +1878,8 @@ static void md400_midi_out_uart_init(void)
 /* ble_midi_tx_write_drop_on_full / ble_midi_rx_write_drop_on_full已在前面按功能规划.md实现 */
 
 static md400_ble_decoder_t md400_ble_decoder;
+static u16 md400_ble_decoder_conn;
+static u16 md400_ble_decoder_conn;
 static u16 ble_midi_decode_packet(const u8 *in, u16 in_len, u8 *out, u16 out_max)
 {
     return md400_ble_decode(&md400_ble_decoder, in, in_len, out, out_max);
@@ -7769,7 +7773,7 @@ static void md400_send_all_sysex(const u8 *raw, u8 raw_len)
 }
 
 /* GT-1000 Roland device ID used for DT1/RQ1. Updated from the Identity
- * Reply when the GT-1000 is attached to USB1; 0x10 (ID 17) is the factory
+ * Reply on the BLE link; 0x10 (ID 17) is the factory
  * default and is used for DIN MIDI OUT when no reply is available. */
 static u8 md400_gt_device_id = GT1000_DEFAULT_DEVICE_ID;
 
@@ -7811,7 +7815,20 @@ static int md400_gt_send_param(u8 param, u8 value7)
     if (!len) {
         return MD400_PLAY_MSG_INVALID;
     }
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+    {
+        int result = md400_gt_send_connected(msg, len);
+
+        if (result < 0) {
+            return MD400_PLAY_MSG_INVALID;
+        }
+        if (!result) {
+            md400_send_all_sysex(msg, len);
+        }
+    }
+#else
     md400_send_all_sysex(msg, len);
+#endif
     /* The GT-1000 does not echo host writes; keep the mirror current. */
     md400_gt_cache_store(param, raw, 0);
     return MD400_DISPLAY_MSG_PACK(MD400_MIDI_TYPE_GT1000, param);
@@ -8628,6 +8645,7 @@ static void md400_ui_display_sync(void)
     md400_pedal_display_sync_data();
 #if CONFIG_MD400_GT1000_SYNC_ENABLE
     md400_gt_card_values_push();
+    md400_gt_watch_mark_dirty();
 #endif
 
     if (md400_daw_active) {
@@ -10584,41 +10602,86 @@ static void md400_gt_sync_ui(void)
 #define MD400_GT_PUMP_CALLS_PER_TICK 125 /* pump every 2 ms -> 250 ms tick */
 #define MD400_GT_PROBE_EVERY_TICKS   4
 #define MD400_GT_PROBE_LIMIT         10
+#define MD400_GT_REPROBE_TICKS      20
 #define MD400_GT_REFRESH_DELAY_TICKS 3
 #define MD400_GT_REFRESH_RETRIES     2
-#define MD400_GT_RQ1_PER_TICK        4
+#define MD400_GT_RQ1_TIMEOUT_TICKS  3
 #define MD400_GT_REFRESH_IDLE        0xff
+#define MD400_GT_EDITOR_LEVEL       0x7F000000UL
+#define MD400_GT_EDITOR_REVISION    0x7F000003UL
+#define MD400_GT_MAX_EDITOR_LEVEL   9
 
 enum {
     MD400_GT_STATE_IDLE = 0,
     MD400_GT_STATE_PROBING,
+    MD400_GT_STATE_EDITOR_SETUP,
     MD400_GT_STATE_CONNECTED,
     MD400_GT_STATE_NOT_GT,
 };
 
-/* The GT-1000 is reached over the BLE central link: Nexfoot connects to a BLE
- * MIDI adaptor plugged into the GT-1000's DIN MIDI IN/OUT. (The GT-1000 offers
- * no MIDI to a full-speed USB host, so USB1 is not used.) */
+/* A BLE MIDI adapter on the GT-1000's DIN ports can use either BLE role. */
 static gt1000_rx_t md400_gt_rx;
 static u8 md400_gt_state;
 static u8 md400_gt_pump_div;
 static u8 md400_gt_probe_count;
+static u8 md400_gt_editor_level;
+static u8 md400_gt_editor_phase;
 static u8 md400_gt_refresh_delay;
 static u8 md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
 static u8 md400_gt_refresh_retries;
 static u8 md400_gt_watch[MD400_GT_BITS];
+static u8 md400_gt_watch_dirty;
+static u32 md400_gt_pending_addr;
+static u8 md400_gt_pending_ticks;
+static u8 md400_gt_pending_reply;
 static u32 md400_gt_context;
+static u16 md400_gt_conn_handle;
 
-static u8 md400_gt_link_up(void)
+static u16 md400_ble_midi_tx_handle(void)
 {
-    return trans_ble_midi_client_is_ready();
+#if CONFIG_BT_GATT_CLIENT_NUM
+    if (trans_ble_midi_client_is_ready()) {
+        u16 handle = 0;
+
+        trans_ble_midi_client_diag(&handle, NULL, NULL, NULL);
+        return handle;
+    }
+#endif
+    if (trans_con_handle &&
+        ble_gatt_server_characteristic_ccc_get(trans_con_handle,
+            ATT_CHARACTERISTIC_BLE_MIDI_IO_01_CLIENT_CONFIGURATION_HANDLE)) {
+        return trans_con_handle;
+    }
+    return 0;
 }
 
-static void md400_gt_send(const u8 *msg, u8 len)
+static int md400_gt_send_connected(const u8 *msg, u8 len)
 {
-    if (msg && len && md400_gt_link_up()) {
-        ble_midi_tx_write_drop_on_full(msg, len);
+    if (!md400_gt_conn_handle || md400_gt_conn_handle != md400_ble_midi_tx_handle() ||
+        md400_gt_state < MD400_GT_STATE_EDITOR_SETUP ||
+        md400_gt_state == MD400_GT_STATE_NOT_GT) {
+        return 0;
     }
+    return ble_midi_tx_write_drop_on_full(msg, len) ? -1 : 1;
+}
+
+static void md400_gt_watch_mark_dirty(void)
+{
+    md400_gt_watch_dirty = 1;
+}
+
+static int md400_gt_read(u32 addr, u8 size)
+{
+    u8 buf[GT1000_RQ1_LEN];
+    u8 len = gt1000_build_rq1(md400_gt_device_id, addr, size, buf, sizeof(buf));
+
+    if (ble_midi_tx_write_drop_on_full(buf, len)) {
+        return 0;
+    }
+    md400_gt_pending_addr = addr;
+    md400_gt_pending_ticks = MD400_GT_RQ1_TIMEOUT_TICKS;
+    md400_gt_pending_reply = 0;
+    return 1;
 }
 
 static void md400_gt_request_refresh(void)
@@ -10678,6 +10741,9 @@ static void md400_gt_watch_build(void)
 static void md400_gt_reset(void)
 {
     md400_gt_state = MD400_GT_STATE_IDLE;
+    md400_gt_device_id = GT1000_DEFAULT_DEVICE_ID;
+    md400_gt_pending_addr = 0;
+    md400_gt_pending_ticks = 0;
     md400_gt_probe_count = 0;
     md400_gt_refresh_delay = 0;
     md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
@@ -10695,26 +10761,33 @@ static void md400_gt_handle_sysex(const u8 *msg, u8 len)
     u8 data_len;
     u8 device_id;
     u8 type_changed;
-    u8 buf[GT1000_DT1_OVERHEAD + 1];
-    u8 one = 1;
     u8 i;
 
     if (gt1000_parse_identity_reply(msg, len, &device_id)) {
-        if (md400_gt_state != MD400_GT_STATE_CONNECTED) {
+        if (md400_gt_state == MD400_GT_STATE_PROBING ||
+            md400_gt_state == MD400_GT_STATE_NOT_GT) {
             md400_gt_device_id = device_id;
-            md400_gt_state = MD400_GT_STATE_CONNECTED;
+            md400_gt_state = MD400_GT_STATE_EDITOR_SETUP;
+            md400_gt_editor_phase = 0;
             md400_gt_cache_invalidate();
-            md400_gt_send(buf, gt1000_build_dt1(md400_gt_device_id,
-                                                GT1000_ADDR_EDITOR_MODE,
-                                                &one, 1, buf, sizeof(buf)));
-            md400_gt_request_refresh();
+            md400_gt_watch_mark_dirty();
             printf("[NEXFOOT_GT] connected dev=0x%02x\r\n",
                    (unsigned)device_id);
         }
         return;
     }
-    if ((md400_gt_state != MD400_GT_STATE_CONNECTED) ||
-        !gt1000_parse_dt1(msg, len, &addr, &data, &data_len)) {
+    if (!gt1000_parse_dt1(msg, len, &addr, &data, &data_len) ||
+        (msg[2] != md400_gt_device_id && msg[2] != 0x7f)) {
+        return;
+    }
+    if (addr == md400_gt_pending_addr && data_len) {
+        md400_gt_pending_ticks = 0;
+        md400_gt_pending_reply = 1;
+        if (addr == MD400_GT_EDITOR_LEVEL) {
+            md400_gt_editor_level = data[0];
+        }
+    }
+    if (md400_gt_state != MD400_GT_STATE_CONNECTED) {
         return;
     }
     if (addr == GT1000_ADDR_CURRENT_PATCH) {
@@ -10753,11 +10826,8 @@ static int md400_gt_ble_rx_tap(const u8 *data, u16 len)
     u16 i;
     u8 msg_len;
 
-    /* A phone on the peripheral role shares this stream: only listen while
-     * Nexfoot is the central and probing or connected to the GT-1000. */
-    if (!md400_gt_link_up() ||
-        ((md400_gt_state != MD400_GT_STATE_PROBING) &&
-         (md400_gt_state != MD400_GT_STATE_CONNECTED))) {
+    if (!md400_gt_conn_handle || md400_gt_conn_handle != md400_ble_midi_tx_handle() ||
+        md400_gt_state == MD400_GT_STATE_IDLE) {
         return 0;
     }
     for (i = 0; data && (i < len); i++) {
@@ -10769,57 +10839,53 @@ static int md400_gt_ble_rx_tap(const u8 *data, u16 len)
     return 0;
 }
 
+/* Read visible TYPEs first. Wait for a DT1 or a timeout before the next RQ1. */
 static void md400_gt_refresh_step(void)
 {
-    const gt1000_param_t *param;
-    u8 buf[GT1000_RQ1_LEN];
-    u8 sent = 0;
     u8 missing = 0;
     u8 i;
+    u8 size;
+    u32 addr;
 
+    if (md400_gt_pending_ticks && --md400_gt_pending_ticks) {
+        return;
+    }
+    md400_gt_pending_addr = 0;
     if (md400_gt_refresh_cursor == MD400_GT_REFRESH_IDLE) {
         if (!md400_gt_refresh_delay || --md400_gt_refresh_delay) {
             return;
         }
-        md400_gt_watch_build();
         md400_gt_refresh_cursor = 0;
     }
-    while ((md400_gt_refresh_cursor < gt1000_param_count()) &&
-           (sent < MD400_GT_RQ1_PER_TICK)) {
-        i = md400_gt_refresh_cursor++;
-        if (!md400_gt_bit(md400_gt_watch, i) ||
-            md400_gt_bit(md400_gt_valid, i)) {
-            continue;
-        }
-        param = gt1000_param_get(i);
-        md400_gt_send(buf, gt1000_build_rq1(md400_gt_device_id,
-                                                 param->addr, 1,
-                                                 buf, sizeof(buf)));
-        sent++;
-    }
-    if (md400_gt_refresh_cursor < gt1000_param_count()) {
-        return;
-    }
-    /* Then each card block's TYPE, once per distinct address. */
-    for (i = 0; i < MD400_ENCODER_COUNT; i++) {
-        u32 type_addr = md400_gt_card_type_addr(i);
-        u8 j;
-
-        if (!type_addr || (md400_gt_card_type[i] != 0xff)) {
-            continue;
-        }
-        for (j = 0; j < i; j++) {
-            if (md400_gt_card_type_addr(j) == type_addr) {
-                break;
+    while (md400_gt_refresh_cursor < MD400_ENCODER_COUNT + gt1000_param_count()) {
+        i = md400_gt_refresh_cursor;
+        size = 1;
+        if (i < MD400_ENCODER_COUNT) {
+            addr = (md400_gt_card_type[i] == 0xff) ? md400_gt_card_type_addr(i) : 0;
+            if (addr) {
+                /* Read the start of the temporary block: SW followed by TYPE. */
+                addr &= ~0x7fUL;
+                size = 2;
             }
+        } else {
+            i -= MD400_ENCODER_COUNT;
+            addr = (md400_gt_bit(md400_gt_watch, i) &&
+                    !md400_gt_bit(md400_gt_valid, i)) ? gt1000_param_get(i)->addr : 0;
         }
-        if (j == i) {
-            md400_gt_send(buf, gt1000_build_rq1(md400_gt_device_id, type_addr, 1,
-                                                buf, sizeof(buf)));
+        if (addr && !md400_gt_read(addr, size)) {
+            return;
         }
-        missing = 1;
+        md400_gt_refresh_cursor++;
+        if (addr) {
+            return;
+        }
     }
     md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
+    for (i = 0; i < MD400_ENCODER_COUNT; i++) {
+        if (md400_gt_card_type_addr(i) && md400_gt_card_type[i] == 0xff) {
+            missing = 1;
+        }
+    }
     for (i = 0; i < gt1000_param_count(); i++) {
         if (md400_gt_bit(md400_gt_watch, i) && !md400_gt_bit(md400_gt_valid, i)) {
             missing = 1;
@@ -10834,17 +10900,57 @@ static void md400_gt_refresh_step(void)
     }
 }
 
+static void md400_gt_editor_setup(void)
+{
+    u8 buf[GT1000_DT1_OVERHEAD + 1];
+    u8 one = 1;
+    u8 len;
+
+    if (md400_gt_pending_ticks && --md400_gt_pending_ticks) {
+        return;
+    }
+    switch (md400_gt_editor_phase) {
+    case 0:
+        if (md400_gt_read(MD400_GT_EDITOR_LEVEL, 1)) {
+            md400_gt_editor_phase = 1;
+        }
+        break;
+    case 1:
+        if (!md400_gt_pending_reply ||
+            md400_gt_editor_level > MD400_GT_MAX_EDITOR_LEVEL) {
+            md400_gt_state = MD400_GT_STATE_NOT_GT;
+            md400_gt_probe_count = 0;
+            break;
+        }
+        len = gt1000_build_dt1(md400_gt_device_id, GT1000_ADDR_EDITOR_MODE,
+                              &one, 1, buf, sizeof(buf));
+        if (!ble_midi_tx_write_drop_on_full(buf, len)) {
+            md400_gt_editor_phase = 2;
+        }
+        break;
+    case 2:
+        if (md400_gt_read(MD400_GT_EDITOR_REVISION, 1)) {
+            md400_gt_editor_phase = 3;
+        }
+        break;
+    case 3:
+        md400_gt_pending_addr = 0;
+        md400_gt_state = MD400_GT_STATE_CONNECTED;
+        md400_gt_request_refresh();
+        break;
+    }
+}
+
 static void md400_gt_tick(void)
 {
     u32 context;
+    u16 handle = md400_ble_midi_tx_handle();
 
-    if (!md400_gt_link_up()) {
-        if (md400_gt_state != MD400_GT_STATE_IDLE) {
-            if (md400_gt_state == MD400_GT_STATE_CONNECTED) {
-                printf("[NEXFOOT_GT] disconnected\r\n");
-            }
-            md400_gt_reset();
-        }
+    if (handle != md400_gt_conn_handle) {
+        md400_gt_reset();
+        md400_gt_conn_handle = handle;
+    }
+    if (!handle) {
         return;
     }
 
@@ -10856,18 +10962,40 @@ static void md400_gt_tick(void)
     case MD400_GT_STATE_PROBING:
         if (md400_gt_probe_count >= (MD400_GT_PROBE_LIMIT *
                                      MD400_GT_PROBE_EVERY_TICKS)) {
-            /* Another BLE MIDI device: leave it alone until it reconnects. */
             md400_gt_state = MD400_GT_STATE_NOT_GT;
+            md400_gt_probe_count = 0;
             return;
         }
         if (!(md400_gt_probe_count % MD400_GT_PROBE_EVERY_TICKS)) {
-            md400_gt_send(gt1000_identity_request,
-                          sizeof(gt1000_identity_request));
+            ble_midi_tx_write_drop_on_full(gt1000_identity_request,
+                                           sizeof(gt1000_identity_request));
         }
         md400_gt_probe_count++;
         return;
+    case MD400_GT_STATE_EDITOR_SETUP:
+        md400_gt_editor_setup();
+        return;
     case MD400_GT_STATE_CONNECTED:
         break;
+    case MD400_GT_STATE_NOT_GT: {
+        u8 i;
+
+        if (++md400_gt_probe_count < MD400_GT_REPROBE_TICKS) {
+            return;
+        }
+        md400_gt_probe_count = 0;
+        /* The adapter can connect before the GT-1000 is ready. Retry only
+         * when the current preset contains a GT-1000 assignment. */
+        md400_gt_watch_build();
+        for (i = 0; i < sizeof(md400_gt_watch); i++) {
+            if (md400_gt_watch[i]) {
+                md400_gt_pending_addr = 0;
+                md400_gt_state = MD400_GT_STATE_PROBING;
+                break;
+            }
+        }
+        return;
+    }
     default:
         return;
     }
@@ -10876,12 +11004,20 @@ static void md400_gt_tick(void)
     context = ((u32)md400_foot_mode << 24) |
               ((u32)md400_active_preset << 16) |
               ((u32)md400_pedal_active_preset << 8) | md400_pedal_page;
-    if (context != md400_gt_context) {
-        md400_gt_context = context;
-        md400_gt_ui_dirty = 1;
-        if (md400_gt_refresh_cursor == MD400_GT_REFRESH_IDLE) {
+    if (context != md400_gt_context || md400_gt_watch_dirty) {
+        u8 watch[sizeof(md400_gt_watch)];
+        u8 cards[sizeof(md400_gt_card_param)];
+
+        md400_gt_watch_dirty = 0;
+        memcpy(watch, md400_gt_watch, sizeof(watch));
+        memcpy(cards, md400_gt_card_param, sizeof(cards));
+        md400_gt_watch_build();
+        if (context != md400_gt_context ||
+            memcmp(watch, md400_gt_watch, sizeof(watch)) ||
+            memcmp(cards, md400_gt_card_param, sizeof(cards))) {
+            md400_gt_context = context;
+            md400_gt_ui_dirty = 1;
             md400_gt_request_refresh();
-            md400_gt_refresh_delay = 1;
         }
     }
     md400_gt_refresh_step();
@@ -15039,7 +15175,14 @@ static void ble_midi_tx_send_pump(void)
     u8 packet[64];
     u16 packet_len;
     u16 raw_len;
+#if CONFIG_BT_GATT_CLIENT_NUM
+    static u8 central_sysex;
+    u8 central_ready = trans_ble_midi_client_is_ready();
 
+    if (!central_ready) {
+        central_sysex = 0;
+    }
+#endif
     local_irq_disable();
     used = midi_ring_used(ble_midi_tx_buf_rp, ble_midi_tx_buf_wp, BLE_MIDI_TX_BUFF_SIZE, ble_midi_tx_full);
     local_irq_enable();
@@ -15048,7 +15191,10 @@ static void ble_midi_tx_send_pump(void)
     }
 
 #if CONFIG_BT_GATT_CLIENT_NUM
-    if (trans_ble_midi_client_is_ready()) {
+    if (central_ready) {
+        u8 next_sysex = central_sysex;
+        u16 consumed;
+
         raw_len = (used > sizeof(raw)) ? sizeof(raw) : used;
         local_irq_disable();
         raw_len = midi_ring_peek_copy(raw, raw_len, ble_midi_tx_buf, ble_midi_tx_buf_rp, ble_midi_tx_buf_wp, BLE_MIDI_TX_BUFF_SIZE, ble_midi_tx_full);
@@ -15058,16 +15204,19 @@ static void ble_midi_tx_send_pump(void)
             return;
         }
 
-        packet_len = ble_midi_encode_packet(raw, raw_len, packet, sizeof(packet));
+        /* The default ATT MTU leaves 20 bytes for a characteristic value. */
+        packet_len = md400_ble_encode_fragment(raw, raw_len, packet, 20,
+                                               &next_sysex, &consumed);
         if (!packet_len) {
             return;
         }
 
         if (trans_ble_midi_client_send_now(packet, packet_len) == 0) {
+            central_sysex = next_sysex;
             local_irq_disable();
-            midi_ring_consume(BLE_MIDI_TX_BUFF_SIZE, &ble_midi_tx_buf_rp, &ble_midi_tx_full, raw_len);
+            midi_ring_consume(BLE_MIDI_TX_BUFF_SIZE, &ble_midi_tx_buf_rp, &ble_midi_tx_full, consumed);
             local_irq_enable();
-            ble_midi_tx_written_bytes += raw_len;
+            ble_midi_tx_written_bytes += consumed;
             ble_midi_tx_packet_bytes += packet_len;
         } else {
             ble_midi_tx_send_failures++;
@@ -15191,6 +15340,10 @@ void trans_ble_midi_on_rx(u16 conn_handle, const u8 *data, u16 len)
         return;
     }
 
+    if (md400_ble_decoder_conn != conn_handle) {
+        md400_ble_decoder_conn = conn_handle;
+        memset(&md400_ble_decoder, 0, sizeof(md400_ble_decoder));
+    }
     decoded_len = ble_midi_decode_packet(data, len, decoded, sizeof(decoded));
     if (!decoded_len) {
         return;

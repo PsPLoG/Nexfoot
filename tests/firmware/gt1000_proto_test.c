@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "gt1000_proto.h"
+#include "md400_ble_codec.h"
 
 static int failures;
 
@@ -214,8 +215,49 @@ static void test_value_format(void)
     CHECK(gt1000_value_fraction(param_index("REV TM"), 1, 64) == 0);
 }
 
+static void test_ble_type_request_at_default_mtu(void)
+{
+    uint8_t rq1[GT1000_RQ1_LEN], decoded[GT1000_RQ1_LEN], packet[20];
+    uint8_t tx_sysex = 0;
+    uint16_t consumed, position = 0, received = 0, size;
+    md400_ble_decoder_t rx = {0};
+
+    CHECK(gt1000_build_rq1(0x10, 0x10001301UL, 1, rq1, sizeof(rq1)) == sizeof(rq1));
+    size = md400_ble_encode_fragment(rq1, sizeof(rq1), packet, sizeof(packet),
+                                     &tx_sysex, &consumed);
+    CHECK(size == 19 && tx_sysex && consumed == sizeof(rq1) - 1);
+    received = md400_ble_decode(&rx, packet, size, decoded, sizeof(decoded));
+    position += consumed;
+    size = md400_ble_encode_fragment(rq1 + position, sizeof(rq1) - position,
+                                     packet, sizeof(packet), &tx_sysex, &consumed);
+    CHECK(size == 3 && !tx_sysex && consumed == 1 && packet[2] == 0xf7);
+    received += md400_ble_decode(&rx, packet, size, decoded + received,
+                                  sizeof(decoded) - received);
+    CHECK(received == sizeof(rq1) && !rx.sysex);
+    CHECK(!memcmp(decoded, rq1, sizeof(rq1)));
+}
+
+static void test_midiport_type_replies(void)
+{
+    /* Replies captured through Nexfoot -> MIDIPORT -> GT-1000 DIN. */
+    const uint8_t identity[] = {0xf0,0x7e,0x10,0x06,0x02,0x41,0x4f,0x03,
+                                0,0,2,0,0,0,0xf7};
+    const uint8_t block[] = {0xf0,0x41,0x10,0,0,0,0x4f,0x12,0x10,0,0x13,0,
+                             0,4,0x29,0x43,0x32,0x40,0,0,0x32,0x49,0xf7};
+    const uint8_t *data;
+    uint32_t addr;
+    uint8_t dev, size;
+
+    CHECK(gt1000_parse_identity_reply(identity, sizeof(identity), &dev) && dev == 0x10);
+    CHECK(gt1000_parse_dt1(block, sizeof(block), &addr, &data, &size));
+    CHECK(addr == 0x10001300UL && size == 9 && data[1] == 4);
+    CHECK(!strcmp(gt1000_type_name(param_index("DS1 SW"), 4), "NATURAL OD"));
+}
+
 int main(void)
 {
+    test_ble_type_request_at_default_mtu();
+    test_midiport_type_replies();
     test_block_types();
     test_value_format();
     test_dt1_editor_mode_matches_capture();
