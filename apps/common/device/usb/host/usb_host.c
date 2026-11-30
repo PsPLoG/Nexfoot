@@ -30,6 +30,51 @@
 
 static struct usb_host_device host_devices[USB_MAX_HW_NUM];// SEC(.usb_h_bss);
 
+#ifndef CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+#define CONFIG_MD400_USB1_DESC_DIAG_ENABLE 0
+#endif
+
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+/* Diagnostic build only: keep the raw descriptors of the last device that
+ * enumerated on USB1 (full-speed host) so they can be read over NanoBridge
+ * (GET_USB_HOST_DESC). Layout, version 1:
+ *   [0] version  [1] mount attempts  [2] last stage  [3] last stage ret (u8)
+ *   [4] parser ret (u8)  [5] device descriptor length
+ *   [6..23] device descriptor  [24..25] wTotalLength  [26..27] captured length
+ *   [28..] configuration descriptor bytes
+ * Stages: 1 dev desc#1, 2 set address, 3 dev desc#2, 4 config header,
+ *         5 full config, 6 set configuration, 7 parsed. */
+#define USB_HOST_DIAG_HEADER 28
+#define USB_HOST_DIAG_CFG_MAX 256
+static u8 usb_host_diag[USB_HOST_DIAG_HEADER + USB_HOST_DIAG_CFG_MAX];
+static u16 usb_host_diag_len;
+
+static void usb_host_diag_stage(const usb_dev usb_id, u8 stage, int ret)
+{
+    if (usb_id == 1) {
+        usb_host_diag[2] = stage;
+        usb_host_diag[3] = (u8)ret;
+    }
+}
+
+u16 usb_host_diag_read(u16 offset, u8 *out, u16 max_len, u16 *total)
+{
+    u16 n = 0;
+
+    if (total) {
+        *total = usb_host_diag_len;
+    }
+    while (out && (offset + n < usb_host_diag_len) && (n < max_len)) {
+        out[n] = usb_host_diag[offset + n];
+        n++;
+    }
+    return n;
+}
+#define USB1_DIAG_STAGE(stage, ret) usb_host_diag_stage(usb_id, (stage), (ret))
+#else
+#define USB1_DIAG_STAGE(stage, ret) do { } while (0)
+#endif
+
 #define     device_to_usbdev(device)	((struct usb_host_device *)((device)->private_data))
 
 
@@ -226,7 +271,32 @@ static int usb_descriptor_parser(struct usb_host_device *host_dev, const u8 *pBu
             printf("inf class %x subclass %x ep %d",
                    interface->bInterfaceClass, interface->bInterfaceSubClass, interface->bNumEndpoints);
 
-            if (interface->bInterfaceClass == USB_CLASS_MASS_STORAGE) {
+            if ((device_desc->idVendor == 0x0582) &&
+                (interface->bInterfaceClass == 0xff)) {
+                /* Roland/BOSS (GT-1000, GT-1000CORE): MIDI is a vendor
+                 * interface (subclass 0x03, bulk alt 0) using USB-MIDI
+                 * event packets. Audio interfaces (subclass 0x02) are
+                 * high-speed only and skipped. */
+                if ((interface->bInterfaceSubClass == USB_SUBCLASS_MIDISTREAMING) &&
+                    (interface->bAlternateSetting == 0) &&
+                    (interface->bNumEndpoints >= 2) &&
+                    (interface_num < MAX_HOST_INTERFACE)) {
+                    log_info("Roland vendor MIDI @ interface %d", interface_num);
+                    i = _usb_audio_parser(host_dev, interface_num, pBuf);
+                    if (i < 0) {
+                        log_error("---%s %d---", __func__, __LINE__);
+                        len = total_len;
+                    } else {
+                        interface_num++;
+                        len += i;
+                        pBuf += i;
+                        have_find_valid_class = true;
+                    }
+                } else {
+                    len += USB_DT_INTERFACE_SIZE;
+                    pBuf += USB_DT_INTERFACE_SIZE;
+                }
+            } else if (interface->bInterfaceClass == USB_CLASS_MASS_STORAGE) {
                 i = _usb_msd_parser(host_dev, interface_num, pBuf);
                 if (i < 0) {
                     log_error("---%s %d---", __func__, __LINE__);
@@ -392,7 +462,19 @@ static u32 _usb_host_mount(const usb_dev usb_id, u32 retry, u32 reset_delay, u32
     struct usb_private_data *private_data = &host_dev->private_data;
 
 
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+    if (usb_id == 1) {
+        memset(usb_host_diag, 0, USB_HOST_DIAG_HEADER);
+        usb_host_diag[0] = 1;
+        usb_host_diag_len = USB_HOST_DIAG_HEADER;
+    }
+#endif
     for (int i = 0; i < retry; i++) {
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+        if (usb_id == 1) {
+            usb_host_diag[1]++;
+        }
+#endif
         usb_h_sie_init(usb_id);
         ret = usb_host_init(usb_id, reset_delay, mount_timeout);
         if (usb_id == 1) {
@@ -416,6 +498,7 @@ static u32 _usb_host_mount(const usb_dev usb_id, u32 retry, u32 reset_delay, u32
         private_data->devnum = 0;
         private_data->ep0_max_packet_size = 8;
         ret = usb_get_device_descriptor(host_dev, &device_desc);
+        USB1_DIAG_STAGE(1, ret);
         if (usb_id == 1) {
             log_info("USB1: get_device_descriptor#1 ret=%x maxp0=%d vendor=%x product=%x", ret, device_desc.bMaxPacketSize0, device_desc.idVendor, device_desc.idProduct);
         }
@@ -424,6 +507,7 @@ static u32 _usb_host_mount(const usb_dev usb_id, u32 retry, u32 reset_delay, u32
         usb_mdelay(20);
         u8 devnum = rand32() % 16 + 1;
         ret = set_address(host_dev, devnum);
+        USB1_DIAG_STAGE(2, ret);
         if (usb_id == 1) {
             log_info("USB1: set_address devnum=%d ret=%x", devnum, ret);
         }
@@ -433,6 +517,13 @@ static u32 _usb_host_mount(const usb_dev usb_id, u32 retry, u32 reset_delay, u32
         /**********get device descriptor*********/
         usb_mdelay(20);
         ret = usb_get_device_descriptor(host_dev, &device_desc);
+        USB1_DIAG_STAGE(3, ret);
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+        if ((usb_id == 1) && !ret) {
+            usb_host_diag[5] = sizeof(device_desc) < 18 ? sizeof(device_desc) : 18;
+            memcpy(&usb_host_diag[6], &device_desc, usb_host_diag[5]);
+        }
+#endif
         if (usb_id == 1) {
             log_info("USB1: get_device_descriptor#2 ret=%x maxp0=%d vendor=%x product=%x", ret, device_desc.bMaxPacketSize0, device_desc.idVendor, device_desc.idProduct);
         }
@@ -442,6 +533,13 @@ static u32 _usb_host_mount(const usb_dev usb_id, u32 retry, u32 reset_delay, u32
         /**********get config descriptor*********/
         struct usb_config_descriptor cfg_desc;
         ret = get_config_descriptor(host_dev, &cfg_desc, USB_DT_CONFIG_SIZE);
+        USB1_DIAG_STAGE(4, ret);
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+        if (usb_id == 1) {
+            usb_host_diag[24] = cfg_desc.wTotalLength & 0xff;
+            usb_host_diag[25] = cfg_desc.wTotalLength >> 8;
+        }
+#endif
         if (usb_id == 1) {
             log_info("USB1: get_config_descriptor header ret=%x total_len=%d", ret, cfg_desc.wTotalLength);
         }
@@ -458,15 +556,32 @@ u8 desc_buf[512] = {0};
 
         ret = get_config_descriptor(host_dev, desc_buf, cfg_desc.wTotalLength);
         printf("USB1 cfg total_len=%d\n", cfg_desc.wTotalLength);
+        USB1_DIAG_STAGE(5, ret);
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+        if ((usb_id == 1) && !ret) {
+            u16 n = min(cfg_desc.wTotalLength, USB_HOST_DIAG_CFG_MAX);
+            memcpy(&usb_host_diag[USB_HOST_DIAG_HEADER], desc_buf, n);
+            usb_host_diag[26] = n & 0xff;
+            usb_host_diag[27] = n >> 8;
+            usb_host_diag_len = USB_HOST_DIAG_HEADER + n;
+        }
+#endif
         check_usb_mount(ret);
 
         /**********set configuration*********/
         ret = set_configuration(host_dev);
+        USB1_DIAG_STAGE(6, ret);
         if (usb_id == 1) {
             log_info("USB1: set_configuration ret=%x", ret);
         }
         /* printf_buf(desc_buf, cfg_desc.wTotalLength); */
         int parse_ret = usb_descriptor_parser(host_dev, desc_buf, cfg_desc.wTotalLength, &device_desc);
+        USB1_DIAG_STAGE(7, ret);
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+        if (usb_id == 1) {
+            usb_host_diag[4] = (u8)parse_ret;
+        }
+#endif
         if (usb_id == 1) {
             log_info("USB1: parser ret=%x", parse_ret);
         }

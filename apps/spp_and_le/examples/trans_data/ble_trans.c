@@ -46,6 +46,16 @@
 #include "md400_ms32.h"
 #include "md400_preset_storage.h"
 #include "md400_flash_store.h"
+#include "gt1000_proto.h"
+
+#ifndef CONFIG_MD400_GT1000_SYNC_ENABLE
+#define CONFIG_MD400_GT1000_SYNC_ENABLE 0
+#endif
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+static int md400_gt_rx_tap(const u8 *data, u16 len);
+static void md400_gt_pump(void);
+#endif
+static void md400_gt_cache_store(u8 param, u8 raw, u8 apply_ui);
 
 #define syscfg_read md400_preset_storage_read
 #define syscfg_write md400_preset_storage_write
@@ -1690,8 +1700,14 @@ static void midi_route_pump(void)
                                 usb_midi_tx_write_drop_on_full, usb1_midi_tx_write_drop_on_full);
     midi_route_one_rx_to_two_tx(usb_midi_rx_buf, USB_MIDI_RX_BUFF_SIZE, &usb_midi_rx_buf_rp, &usb_midi_rx_buf_wp, &usb_midi_rx_full,
                                 ble_midi_tx_write_drop_on_full, usb1_midi_tx_write_drop_on_full);
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+    midi_route_one_rx_to_three_tx(usb1_midi_rx_buf, USB1_MIDI_RX_BUFF_SIZE, &usb1_midi_rx_buf_rp, &usb1_midi_rx_buf_wp, &usb1_midi_rx_full,
+                                  usb_midi_tx_write_drop_on_full, ble_midi_tx_write_drop_on_full,
+                                  md400_gt_rx_tap);
+#else
     midi_route_one_rx_to_two_tx(usb1_midi_rx_buf, USB1_MIDI_RX_BUFF_SIZE, &usb1_midi_rx_buf_rp, &usb1_midi_rx_buf_wp, &usb1_midi_rx_full,
                                 usb_midi_tx_write_drop_on_full, ble_midi_tx_write_drop_on_full);
+#endif
 #else
     midi_route_one_rx_to_two_tx(ble_midi_rx_buf, BLE_MIDI_RX_BUFF_SIZE, &ble_midi_rx_buf_rp, &ble_midi_rx_buf_wp, &ble_midi_rx_full,
                                 usb_midi_tx_write_drop_on_full, NULL);
@@ -1726,6 +1742,9 @@ static void ble_midi_uart_bridge_pump_tick(void)
     usb_midi_ac632n_kick_tx();
 #if CONFIG_MD400_MIDI_OUT_ENABLE || CONFIG_MD400_UART_MIDI_BRIDGE_ENABLE
     uart_midi_uart_tx_send_pump();
+#endif
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+    md400_gt_pump();
 #endif
 #if CONFIG_MD400_USB1_HOST_MIDI_ENABLE
     usb1_midi_tx_send_pump();
@@ -1883,7 +1902,10 @@ enum {
     MD400_MIDI_TYPE_OFF = 6,
     MD400_MIDI_TYPE_NOTE_OFF = 7,
     MD400_MIDI_TYPE_CUSTOM = 8,
-    MD400_MIDI_TYPE_MAX = MD400_MIDI_TYPE_CUSTOM,
+    /* data1 = gt1000_proto.c parameter index; value range is mapped onto
+     * the parameter's wire range and sent as a Roland DT1. */
+    MD400_MIDI_TYPE_GT1000 = 9,
+    MD400_MIDI_TYPE_MAX = MD400_MIDI_TYPE_GT1000,
 };
 
 static const u8 md400_edit_type_order[] = {
@@ -1894,6 +1916,7 @@ static const u8 md400_edit_type_order[] = {
     MD400_MIDI_TYPE_PITCH,
     MD400_MIDI_TYPE_PRESSURE,
     MD400_MIDI_TYPE_SYSEX,
+    MD400_MIDI_TYPE_GT1000,
     MD400_MIDI_TYPE_OFF,
 };
 
@@ -2018,6 +2041,7 @@ enum {
     MD400_NB_CMD_GET_EDIT_KEY_STATE = 0x2A,
     MD400_NB_CMD_GET_BLE_MIDI_STATE = 0x2B,
     MD400_NB_CMD_GET_DISPLAY_STATE = 0x2C,
+    MD400_NB_CMD_GET_USB_HOST_DESC = 0x2D, /* --usb1-diag builds only */
     MD400_NB_CMD_EVENT_INJECT   = 0x30,
     MD400_NB_CMD_GET_EVENT_LOG  = 0x31,
     MD400_NB_CMD_GET_ACTION_STATE = 0x32,
@@ -7689,6 +7713,55 @@ static void md400_send_all_sysex(const u8 *raw, u8 raw_len)
 #endif
 }
 
+/* GT-1000 Roland device ID used for DT1/RQ1. Updated from the Identity
+ * Reply when the GT-1000 is attached to USB1; 0x10 (ID 17) is the factory
+ * default and is used for DIN MIDI OUT when no reply is available. */
+static u8 md400_gt_device_id = GT1000_DEFAULT_DEVICE_ID;
+
+static void md400_gt_fix_sysex_segments(u8 *raw, u8 len)
+{
+    u8 pos = 0;
+    u8 end;
+
+    while (raw && (pos < len)) {
+        if (raw[pos] != 0xF0) {
+            pos++;
+            continue;
+        }
+        end = pos + 1;
+        while ((end < len) && (raw[end] != 0xF7)) {
+            end++;
+        }
+        if (end >= len) {
+            return;
+        }
+        gt1000_fix_dt1_checksum(&raw[pos], end - pos + 1);
+        pos = end + 1;
+    }
+}
+
+static int md400_gt_send_param(u8 param, u8 value7)
+{
+    u8 msg[GT1000_DT1_OVERHEAD + 1];
+    u8 raw;
+    u8 len;
+    const gt1000_param_t *desc = gt1000_param_get(param);
+
+    if (!desc) {
+        return MD400_PLAY_MSG_INVALID;
+    }
+    raw = gt1000_value_from_midi(param, value7);
+    len = gt1000_build_dt1(md400_gt_device_id, desc->addr, &raw, 1,
+                           msg, sizeof(msg));
+    if (!len) {
+        return MD400_PLAY_MSG_INVALID;
+    }
+    md400_send_all_sysex(msg, len);
+    /* The GT-1000 does not echo host writes; keep the mirror current. */
+    md400_gt_cache_store(param, raw, 0);
+    return MD400_DISPLAY_MSG_PACK(MD400_MIDI_TYPE_GT1000, param);
+}
+
 static u8 md400_edit_subject_event(u8 subject)
 {
     switch (subject) {
@@ -7944,6 +8017,8 @@ static u8 md400_edit_display_message_number(const md400_assignment_t *assignment
         return md400_assignment_sysex_template_id(assignment);
     case MD400_MIDI_TYPE_CUSTOM:
         return md400_assignment_custom_template_id(assignment);
+    case MD400_MIDI_TYPE_GT1000:
+        return assignment->data1 & 0x7f;
     case MD400_MIDI_TYPE_PC:
     case MD400_MIDI_TYPE_PITCH:
     case MD400_MIDI_TYPE_PRESSURE:
@@ -7973,6 +8048,10 @@ static void md400_edit_set_message_number(md400_assignment_t *assignment,
         break;
     case MD400_MIDI_TYPE_CUSTOM:
         assignment->sysex_id = value;
+        break;
+    case MD400_MIDI_TYPE_GT1000:
+        assignment->data1 = (value < gt1000_param_count()) ?
+                            value : (gt1000_param_count() - 1);
         break;
     case MD400_MIDI_TYPE_PC:
     case MD400_MIDI_TYPE_PITCH:
@@ -8715,6 +8794,10 @@ static void md400_pedal_edit_apply_encoder(u8 editor_encoder, u8 value,
     if (md400_edit_page_is_message()) {
         if (editor_encoder == 1) {
             assignment.type = md400_edit_type_from_selector(value);
+            if ((assignment.type == MD400_MIDI_TYPE_GT1000) &&
+                (assignment.data1 >= gt1000_param_count())) {
+                assignment.data1 = 0;
+            }
         } else if (editor_encoder == 2) {
             assignment.channel = value & 0x0f;
         } else if (editor_encoder == 3) {
@@ -8857,6 +8940,10 @@ static void md400_edit_apply_encoder(u8 editor_encoder, u8 value, u8 event)
     } else if (md400_edit_page_is_message()) {
         if (editor_encoder == 1) {
             assignment->type = md400_edit_type_from_selector(value);
+            if ((assignment->type == MD400_MIDI_TYPE_GT1000) &&
+                (assignment->data1 >= gt1000_param_count())) {
+                assignment->data1 = 0;
+            }
         } else if (editor_encoder == 2) {
             assignment->channel = value & 0x0f;
         } else if (editor_encoder == 3) {
@@ -8964,6 +9051,9 @@ static u8 md400_send_assignment_custom_sysex_id(const md400_assignment_t *assign
     }
     md400_sysex_send_buf[len + 1] = 0xF7;
     md400_template_record_buf_release();
+    /* A GT-1000 DT1 template with a variable value byte needs its Roland
+     * checksum recomputed or the device ignores it. */
+    gt1000_fix_dt1_checksum(md400_sysex_send_buf, len + 2);
     md400_send_all_sysex(md400_sysex_send_buf, len + 2);
     return 1;
 }
@@ -9139,6 +9229,7 @@ static int md400_send_assignment_custom_midi_id(const md400_assignment_t *assign
         md400_custom_send_buf[template->value_index] = out_value & 0x7f;
     }
     md400_template_record_buf_release();
+    md400_gt_fix_sysex_segments(md400_custom_send_buf, len);
     return md400_send_custom_raw(md400_custom_send_buf, len);
 }
 
@@ -9311,6 +9402,8 @@ static int md400_assignment_send_output_value(const md400_assignment_t *assignme
             return display_msg;
         }
         return md400_play_display_msg_from_output(assignment, out_value, 0);
+    case MD400_MIDI_TYPE_GT1000:
+        return md400_gt_send_param(assignment->data1, out_value);
     default:
         break;
     }
@@ -9968,11 +10061,498 @@ static void md400_foot_mode_set(u8 mode)
     }
 }
 
+/* ------------------------------------------------------------------------
+ * GT-1000 / GT-1000CORE parameter mirror and USB1 host sync.
+ *
+ * The mirror holds the last known wire value of each gt1000_proto.c
+ * parameter. Footswitch (gesture/pedal) toggles and knob positions assigned
+ * to MD400_MIDI_TYPE_GT1000 follow it, so a change made on the GT-1000 or a
+ * patch change is reflected before the next press.
+ *
+ * USB1 sync: Identity Request -> GT-1000 Identity Reply -> DT1 0x7F000001=1
+ * (the editor streaming mode used by the official editor) -> the GT-1000
+ * sends DT1 for every parameter change. A CURRENT_PATCH DT1 invalidates the
+ * mirror and the assigned parameters are read back with RQ1.
+ * --------------------------------------------------------------------- */
+#define MD400_GT_BITS ((GT1000_PARAM_MAX + 7) / 8)
+
+static u8 md400_gt_value[GT1000_PARAM_MAX];
+static u8 md400_gt_valid[MD400_GT_BITS];
+static u8 md400_gt_ui_dirty;
+
+static u8 md400_gt_bit(const u8 *bits, u8 index)
+{
+    return (bits[index >> 3] >> (index & 7)) & 1;
+}
+
+static void md400_gt_bit_set(u8 *bits, u8 index, u8 on)
+{
+    if (on) {
+        bits[index >> 3] |= (u8)BIT(index & 7);
+    } else {
+        bits[index >> 3] &= (u8)~BIT(index & 7);
+    }
+}
+
+static void md400_gt_cache_store(u8 param, u8 raw, u8 apply_ui)
+{
+    if (param >= gt1000_param_count()) {
+        return;
+    }
+    if (!md400_gt_bit(md400_gt_valid, param) ||
+        (md400_gt_value[param] != raw)) {
+        md400_gt_ui_dirty |= apply_ui;
+    }
+    md400_gt_value[param] = raw;
+    md400_gt_bit_set(md400_gt_valid, param, 1);
+}
+
+/* Pedal-mode footswitch on a GT-1000 switch: flip the mirrored state.
+ * Returns the display message, or MD400_PLAY_MSG_INVALID if not handled. */
+static int md400_gt_pedal_toggle(const md400_assignment_t *assignment,
+                                 u8 *out_value)
+{
+    u8 param;
+    u8 on;
+
+    if (!assignment || (assignment->type != MD400_MIDI_TYPE_GT1000)) {
+        return MD400_PLAY_MSG_INVALID;
+    }
+    param = assignment->data1;
+    if (!gt1000_param_is_switch(param)) {
+        return MD400_PLAY_MSG_INVALID;
+    }
+    on = md400_gt_bit(md400_gt_valid, param) &&
+         (md400_gt_value[param] != gt1000_param_get(param)->raw_min);
+    *out_value = on ? 0 : 127;
+    return md400_gt_send_param(param, *out_value);
+}
+
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+static void md400_gt_cache_invalidate(void)
+{
+    memset(md400_gt_valid, 0, sizeof(md400_gt_valid));
+}
+
+/* Inverse of md400_scale_value(): controller position for an output value. */
+static u8 md400_gt_unscale(const md400_assignment_t *assignment, u8 value7)
+{
+    u8 min = assignment->value_min;
+    u8 max = assignment->value_max;
+    u8 span;
+
+    if (max >= min) {
+        span = max - min;
+        if (!span || (value7 <= min)) {
+            return 0;
+        }
+        if (value7 >= max) {
+            return 127;
+        }
+        return (u8)((((u16)(value7 - min)) * 127 + (span / 2)) / span);
+    }
+    span = min - max;
+    if (value7 >= min) {
+        return 0;
+    }
+    if (value7 <= max) {
+        return 127;
+    }
+    return (u8)((((u16)(min - value7)) * 127 + (span / 2)) / span);
+}
+
+/* 1 when the mirrored value is closer to the assignment's ON (value_max)
+ * output than to its OFF (value_min) output; 0xff when unknown. */
+static u8 md400_gt_assignment_state(const md400_assignment_t *assignment)
+{
+    u8 param;
+    u8 value7;
+    u8 d_on;
+    u8 d_off;
+
+    if (!assignment || (assignment->type != MD400_MIDI_TYPE_GT1000)) {
+        return 0xff;
+    }
+    param = assignment->data1;
+    if ((param >= gt1000_param_count()) ||
+        !md400_gt_bit(md400_gt_valid, param)) {
+        return 0xff;
+    }
+    value7 = gt1000_midi_from_value(param, md400_gt_value[param]);
+    d_on = (value7 > assignment->value_max) ?
+           (value7 - assignment->value_max) : (assignment->value_max - value7);
+    d_off = (value7 > assignment->value_min) ?
+            (value7 - assignment->value_min) : (assignment->value_min - value7);
+    return (d_on < d_off) ? 1 : 0;
+}
+
+static u8 md400_gt_knob_position(const md400_assignment_t *assignment,
+                                 u8 *position)
+{
+    u8 param;
+
+    if (!assignment || (assignment->type != MD400_MIDI_TYPE_GT1000) ||
+        (assignment->behavior == MD400_BEHAVIOR_RELATIVE)) {
+        return 0;
+    }
+    param = assignment->data1;
+    if ((param >= gt1000_param_count()) ||
+        !md400_gt_bit(md400_gt_valid, param)) {
+        return 0;
+    }
+    *position = md400_gt_unscale(
+        assignment, gt1000_midi_from_value(param, md400_gt_value[param]));
+    return 1;
+}
+
+/* Apply the mirror to toggle states and knob positions. Runs from the MIDI
+ * pump (task context), never from the USB RX timer. */
+static void md400_gt_sync_ui(void)
+{
+    md400_assignment_t pedal_assignment;
+    md400_preset_t *preset;
+    md400_pedal_action_t *action;
+    u8 knobs_changed = 0;
+    u8 position;
+    u8 state;
+    u8 i;
+    u8 g;
+
+    md400_gt_ui_dirty = 0;
+    if (md400_daw_active || (md400_ui_mode == MD400_UI_MODE_EDIT)) {
+        return;
+    }
+
+    if (md400_foot_mode == MD400_FOOT_MODE_PEDAL) {
+        for (i = 1; i <= MD400_PEDAL_SLOT_COUNT; i++) {
+            action = md400_pedal_action_at(md400_pedal_active_preset,
+                                           md400_pedal_page, i);
+            if (!action) {
+                continue;
+            }
+            md400_pedal_action_assignment_get(action, 1, &pedal_assignment);
+            if (md400_gt_knob_position(&pedal_assignment, &position) &&
+                (md400_pedal_rotate_value[md400_pedal_active_preset]
+                                         [md400_pedal_page][i - 1] != position)) {
+                md400_pedal_rotate_value[md400_pedal_active_preset]
+                                        [md400_pedal_page][i - 1] = position;
+                knobs_changed = 1;
+            }
+        }
+    } else {
+        preset = &md400_store.preset[md400_active_preset];
+        for (i = 0; i < MD400_ENCODER_COUNT; i++) {
+            if (md400_gt_knob_position(&preset->encoder[i], &position) &&
+                (md400_encoder_runtime_value[i] != position)) {
+                md400_encoder_runtime_value[i] = position;
+                knobs_changed = 1;
+            }
+            for (g = 0; g < MD400_ENCODER_GESTURE_COUNT; g++) {
+                if (preset->encoder_gesture[i][g].behavior !=
+                    MD400_BEHAVIOR_TOGGLE) {
+                    continue;
+                }
+                state = md400_gt_assignment_state(&preset->encoder_gesture[i][g]);
+                if (state != 0xff) {
+                    md400_encoder_gesture_toggle_state[i][g] = state;
+                }
+            }
+        }
+        for (i = 0; i < MD400_COMBO_COUNT; i++) {
+            for (g = 0; g < MD400_COMBO_GESTURE_COUNT; g++) {
+                if (preset->combo_gesture[i][g].behavior !=
+                    MD400_BEHAVIOR_TOGGLE) {
+                    continue;
+                }
+                state = md400_gt_assignment_state(&preset->combo_gesture[i][g]);
+                if (state != 0xff) {
+                    md400_combo_gesture_toggle_state[i][g] = state;
+                }
+            }
+        }
+    }
+
+    if (knobs_changed) {
+        md400_sync_ms32_encoder_runtime_values();
+    }
+    md400_led_sync();
+}
+
+extern u8 usb1_host_mounted;
+
+#define MD400_GT_PUMP_CALLS_PER_TICK 125 /* pump every 2 ms -> 250 ms tick */
+#define MD400_GT_PROBE_EVERY_TICKS   4
+#define MD400_GT_PROBE_LIMIT         10
+#define MD400_GT_REFRESH_DELAY_TICKS 3
+#define MD400_GT_REFRESH_RETRIES     2
+#define MD400_GT_RQ1_PER_TICK        4
+#define MD400_GT_REFRESH_IDLE        0xff
+
+enum {
+    MD400_GT_STATE_IDLE = 0,
+    MD400_GT_STATE_PROBING,
+    MD400_GT_STATE_CONNECTED,
+    MD400_GT_STATE_NOT_GT,
+};
+
+static gt1000_rx_t md400_gt_rx;
+static u8 md400_gt_state;
+static u8 md400_gt_pump_div;
+static u8 md400_gt_probe_count;
+static u8 md400_gt_refresh_delay;
+static u8 md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
+static u8 md400_gt_refresh_retries;
+static u8 md400_gt_watch[MD400_GT_BITS];
+static u32 md400_gt_context;
+
+static void md400_gt_usb1_send(const u8 *msg, u8 len)
+{
+    if (msg && len) {
+        usb1_midi_tx_write_drop_on_full(msg, len);
+    }
+}
+
+static void md400_gt_request_refresh(void)
+{
+    md400_gt_refresh_delay = MD400_GT_REFRESH_DELAY_TICKS;
+    md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
+    md400_gt_refresh_retries = MD400_GT_REFRESH_RETRIES;
+}
+
+static void md400_gt_watch_add(const md400_assignment_t *assignment)
+{
+    if (assignment && (assignment->type == MD400_MIDI_TYPE_GT1000) &&
+        (assignment->data1 < gt1000_param_count())) {
+        md400_gt_bit_set(md400_gt_watch, assignment->data1, 1);
+    }
+}
+
+static void md400_gt_watch_build(void)
+{
+    md400_assignment_t pedal_assignment;
+    md400_preset_t *preset;
+    md400_pedal_action_t *action;
+    u8 i;
+    u8 g;
+
+    memset(md400_gt_watch, 0, sizeof(md400_gt_watch));
+    if (md400_foot_mode == MD400_FOOT_MODE_PEDAL) {
+        for (i = 1; i <= MD400_PEDAL_SLOT_COUNT; i++) {
+            action = md400_pedal_action_at(md400_pedal_active_preset,
+                                           md400_pedal_page, i);
+            if (!action) {
+                continue;
+            }
+            md400_pedal_action_assignment_get(action, 0, &pedal_assignment);
+            md400_gt_watch_add(&pedal_assignment);
+            md400_pedal_action_assignment_get(action, 1, &pedal_assignment);
+            md400_gt_watch_add(&pedal_assignment);
+        }
+        return;
+    }
+    preset = &md400_store.preset[md400_active_preset];
+    for (i = 0; i < MD400_ENCODER_COUNT; i++) {
+        md400_gt_watch_add(&preset->encoder[i]);
+        for (g = 0; g < MD400_ENCODER_GESTURE_COUNT; g++) {
+            md400_gt_watch_add(&preset->encoder_gesture[i][g]);
+        }
+    }
+    for (i = 0; i < MD400_COMBO_COUNT; i++) {
+        for (g = 0; g < MD400_COMBO_GESTURE_COUNT; g++) {
+            md400_gt_watch_add(&preset->combo_gesture[i][g]);
+        }
+    }
+    md400_gt_watch_add(&preset->pedal);
+}
+
+static void md400_gt_reset(void)
+{
+    md400_gt_state = MD400_GT_STATE_IDLE;
+    md400_gt_probe_count = 0;
+    md400_gt_refresh_delay = 0;
+    md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
+    gt1000_rx_reset(&md400_gt_rx);
+    md400_gt_cache_invalidate();
+}
+
+static void md400_gt_handle_sysex(const u8 *msg, u8 len)
+{
+    const gt1000_param_t *param;
+    const u8 *data;
+    u32 addr;
+    u32 start;
+    u32 linear;
+    u8 data_len;
+    u8 device_id;
+    u8 buf[GT1000_DT1_OVERHEAD + 1];
+    u8 one = 1;
+    u8 i;
+
+    if (gt1000_parse_identity_reply(msg, len, &device_id)) {
+        if (md400_gt_state != MD400_GT_STATE_CONNECTED) {
+            md400_gt_device_id = device_id;
+            md400_gt_state = MD400_GT_STATE_CONNECTED;
+            md400_gt_cache_invalidate();
+            md400_gt_usb1_send(buf, gt1000_build_dt1(md400_gt_device_id,
+                                                     GT1000_ADDR_EDITOR_MODE,
+                                                     &one, 1, buf, sizeof(buf)));
+            md400_gt_request_refresh();
+            printf("[NEXFOOT_GT] connected dev=0x%02x\r\n",
+                   (unsigned)device_id);
+        }
+        return;
+    }
+    if ((md400_gt_state != MD400_GT_STATE_CONNECTED) ||
+        !gt1000_parse_dt1(msg, len, &addr, &data, &data_len)) {
+        return;
+    }
+    if (addr == GT1000_ADDR_CURRENT_PATCH) {
+        md400_gt_cache_invalidate();
+        md400_gt_request_refresh();
+        return;
+    }
+    start = gt1000_addr_linear(addr);
+    for (i = 0; i < gt1000_param_count(); i++) {
+        param = gt1000_param_get(i);
+        linear = gt1000_addr_linear(param->addr);
+        if ((linear >= start) && ((linear - start) < data_len)) {
+            md400_gt_cache_store(i, data[linear - start], 1);
+        }
+    }
+}
+
+static int md400_gt_rx_tap(const u8 *data, u16 len)
+{
+    u16 i;
+    u8 msg_len;
+
+    if (md400_gt_state == MD400_GT_STATE_NOT_GT) {
+        return 0;
+    }
+    for (i = 0; data && (i < len); i++) {
+        msg_len = gt1000_rx_feed(&md400_gt_rx, data[i]);
+        if (msg_len) {
+            md400_gt_handle_sysex(md400_gt_rx.buf, msg_len);
+        }
+    }
+    return 0;
+}
+
+static void md400_gt_refresh_step(void)
+{
+    const gt1000_param_t *param;
+    u8 buf[GT1000_RQ1_LEN];
+    u8 sent = 0;
+    u8 missing = 0;
+    u8 i;
+
+    if (md400_gt_refresh_cursor == MD400_GT_REFRESH_IDLE) {
+        if (!md400_gt_refresh_delay || --md400_gt_refresh_delay) {
+            return;
+        }
+        md400_gt_watch_build();
+        md400_gt_refresh_cursor = 0;
+    }
+    while ((md400_gt_refresh_cursor < gt1000_param_count()) &&
+           (sent < MD400_GT_RQ1_PER_TICK)) {
+        i = md400_gt_refresh_cursor++;
+        if (!md400_gt_bit(md400_gt_watch, i) ||
+            md400_gt_bit(md400_gt_valid, i)) {
+            continue;
+        }
+        param = gt1000_param_get(i);
+        md400_gt_usb1_send(buf, gt1000_build_rq1(md400_gt_device_id,
+                                                 param->addr, 1,
+                                                 buf, sizeof(buf)));
+        sent++;
+    }
+    if (md400_gt_refresh_cursor < gt1000_param_count()) {
+        return;
+    }
+    md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
+    for (i = 0; i < gt1000_param_count(); i++) {
+        if (md400_gt_bit(md400_gt_watch, i) && !md400_gt_bit(md400_gt_valid, i)) {
+            missing = 1;
+            break;
+        }
+    }
+    /* The GT-1000 ignores RQ1 for a short time after a patch change; ask
+     * again for whatever did not answer. */
+    if (missing && md400_gt_refresh_retries) {
+        md400_gt_refresh_retries--;
+        md400_gt_refresh_delay = 2;
+    }
+}
+
+static void md400_gt_tick(void)
+{
+    u32 context;
+
+    if (!usb1_host_mounted) {
+        if (md400_gt_state != MD400_GT_STATE_IDLE) {
+            md400_gt_reset();
+            printf("[NEXFOOT_GT] disconnected\r\n");
+        }
+        return;
+    }
+
+    switch (md400_gt_state) {
+    case MD400_GT_STATE_IDLE:
+        md400_gt_state = MD400_GT_STATE_PROBING;
+        md400_gt_probe_count = 0;
+        /* fall through */
+    case MD400_GT_STATE_PROBING:
+        if (md400_gt_probe_count >= (MD400_GT_PROBE_LIMIT *
+                                     MD400_GT_PROBE_EVERY_TICKS)) {
+            /* Another USB MIDI device: stop polling until it is replugged. */
+            md400_gt_state = MD400_GT_STATE_NOT_GT;
+            return;
+        }
+        if (!(md400_gt_probe_count % MD400_GT_PROBE_EVERY_TICKS)) {
+            md400_gt_usb1_send(gt1000_identity_request,
+                               sizeof(gt1000_identity_request));
+        }
+        md400_gt_probe_count++;
+        return;
+    case MD400_GT_STATE_CONNECTED:
+        break;
+    default:
+        return;
+    }
+
+    /* Preset, page or foot-mode change exposes different assignments. */
+    context = ((u32)md400_foot_mode << 24) |
+              ((u32)md400_active_preset << 16) |
+              ((u32)md400_pedal_active_preset << 8) | md400_pedal_page;
+    if (context != md400_gt_context) {
+        md400_gt_context = context;
+        md400_gt_ui_dirty = 1;
+        if (md400_gt_refresh_cursor == MD400_GT_REFRESH_IDLE) {
+            md400_gt_request_refresh();
+            md400_gt_refresh_delay = 1;
+        }
+    }
+    md400_gt_refresh_step();
+}
+
+static void md400_gt_pump(void)
+{
+    if (++md400_gt_pump_div >= MD400_GT_PUMP_CALLS_PER_TICK) {
+        md400_gt_pump_div = 0;
+        md400_gt_tick();
+    }
+    if (md400_gt_ui_dirty) {
+        md400_gt_sync_ui();
+    }
+}
+#endif
+
 static void md400_pedal_release_action(u8 slot)
 {
     md400_pedal_action_t *action;
     md400_assignment_t assignment;
     int display_msg;
+    u8 out_value;
 
     if ((slot < 1) || (slot > MD400_PEDAL_SLOT_COUNT)) {
         return;
@@ -10017,13 +10597,19 @@ static void md400_pedal_release_action(u8 slot)
         return;
     }
 
-    display_msg = md400_assignment_send_output_value(
-        &assignment, slot, assignment.value_default);
+    /* GT-1000 effect switches behave like stompboxes: each press flips the
+     * state mirrored from the GT-1000. Other types send the release value. */
+    out_value = assignment.value_default;
+    display_msg = md400_gt_pedal_toggle(&assignment, &out_value);
+    if (display_msg == MD400_PLAY_MSG_INVALID) {
+        out_value = assignment.value_default;
+        display_msg = md400_assignment_send_output_value(
+            &assignment, slot, out_value);
+    }
     md400_play_show_assignment_sent(
         &assignment, MD400_EVENT_ENCODER_RELEASE, slot,
-        display_msg, assignment.value_default);
-    md400_log_event(0x06, MD400_EVENT_ENCODER_RELEASE, slot,
-                    assignment.value_default);
+        display_msg, out_value);
+    md400_log_event(0x06, MD400_EVENT_ENCODER_RELEASE, slot, out_value);
     printf("[NEXFOOT_PEDAL] release preset=%u page=%u ft=%u type=%u ch=%u num=%u value=%u\r\n",
            (unsigned)(md400_pedal_active_preset + 1),
            (unsigned)(md400_pedal_page + 1),
@@ -13424,6 +14010,38 @@ static void md400_nb_sysex_handle(const u8 *sysex, u16 len)
 
     case MD400_NB_CMD_GET_USB_HOST_STATE:
         reply_len = md400_runtime_usb_host_state_snapshot(reply, 18);
+        break;
+
+    case MD400_NB_CMD_GET_USB_HOST_DESC:
+#if CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+    {
+        /* Request OFFSET:u14. Reply TOTAL:u14 OFFSET:u14 COUNT, then COUNT
+         * bytes as high/low nibble pairs (11 bytes fit the 28-byte reply). */
+        extern u16 usb_host_diag_read(u16 offset, u8 *out, u16 max_len, u16 *total);
+        u8 chunk[11];
+        u16 total = 0;
+        u16 offset;
+        u16 count;
+        u16 i;
+
+        if (payload_len < 2) {
+            status = MD400_NB_STATUS_BAD_LENGTH;
+            break;
+        }
+        offset = md400_get_u14(payload);
+        count = usb_host_diag_read(offset, chunk, sizeof(chunk), &total);
+        md400_put_u14(&reply[0], total);
+        md400_put_u14(&reply[2], offset);
+        reply[4] = (u8)count;
+        for (i = 0; i < count; i++) {
+            reply[5 + i * 2] = chunk[i] >> 4;
+            reply[6 + i * 2] = chunk[i] & 0x0f;
+        }
+        reply_len = (u8)(5 + count * 2);
+    }
+#else
+        status = MD400_NB_STATUS_UNSUPPORTED;
+#endif
         break;
 
     case MD400_NB_CMD_GET_LED_STATE:

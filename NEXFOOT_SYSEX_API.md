@@ -140,9 +140,9 @@ TYPE CHANNEL DATA1 MIN MAX DEFAULT BEHAVIOR OUTPUTS TEMPLATE
 
 | Index | Field | Range | Meaning |
 | ---: | --- | --- | --- |
-| 0 | `TYPE` | `0..8` | MIDI message type |
+| 0 | `TYPE` | `0..9` | MIDI message type |
 | 1 | `CHANNEL` | `1..16` | Human-readable MIDI channel; firmware converts to `0..15` internally |
-| 2 | `DATA1` | `0..127` | CC number, note number, or release/off template slot |
+| 2 | `DATA1` | `0..127` | CC number, note number, release/off template slot, or GT-1000 parameter index |
 | 3 | `MIN` | `0..127` | Minimum/off value |
 | 4 | `MAX` | `0..127` | Maximum/on value |
 | 5 | `DEFAULT` | `0..127` | Initial value or absolute gesture value |
@@ -168,12 +168,24 @@ available-output mask instead.
 | `6` | Off | Sends nothing |
 | `7` | Note Off | `8n DATA1 VALUE` |
 | `8` | Custom MIDI template | Sends a stored raw MIDI byte sequence |
+| `9` | GT-1000 parameter | Roland DT1 `F0 41 dev 00 00 00 4F 12 addr VALUE sum F7` for parameter `DATA1` |
 
 `n` is `CHANNEL - 1`.
 
 For SysEx or custom assignments used as gates, `TEMPLATE` selects the on/press
 slot. If `DATA1` is `1..4`, it selects the off/release slot; otherwise release
 uses the same slot as press.
+
+Type `9` maps the 7-bit output value (`MIN`..`MAX` scaling as for other
+types) onto the selected GT-1000/GT-1000CORE parameter's own range; effect
+switches send ON when the value is `64` or more. `CHANNEL` is not used: the
+Roland device ID comes from the GT-1000 Identity Reply on USB1, or the factory
+default `10h` (device ID 17). The parameter index list is
+`apps/spp_and_le/examples/trans_data/gt1000_proto.c`; indices are stable and new
+parameters are appended. See [GT-1000 integration](docs/gt1000.md).
+
+SysEx and custom templates that contain a GT-1000 DT1 have their Roland
+checksum recomputed after the value byte is substituted.
 
 If a type-5 assignment references an empty or invalid custom SysEx slot, the
 firmware falls back to this built-in message:
@@ -272,6 +284,7 @@ and `0C` = 3+4.
 | GET_EDIT_KEY_STATE | `2A` | Physical edit-key scanner telemetry |
 | GET_BLE_MIDI_STATE | `2B` | BLE MIDI telemetry |
 | GET_DISPLAY_STATE | `2C` | Display/UI snapshot |
+| GET_USB_HOST_DESC | `2D` | USB1 device descriptor capture (`--usb1-diag` builds only) |
 | EVENT_INJECT | `30` | Inject a test/UI event |
 | GET_EVENT_LOG | `31` | Read four latest runtime events |
 | GET_ACTION_STATE | `32` | Read toggle/momentary action masks |
@@ -318,7 +331,7 @@ Success payload, 10 bytes:
 | 0 | Encoder count | `4` |
 | 1 | MIDI preset count | `20` |
 | 2 | Protocol version | `1` |
-| 3 | Type mask | Bit `n` indicates basic type `n`; custom type 8 is accepted even though it cannot fit this 7-bit mask |
+| 3 | Type mask | Bit `n` indicates basic type `n`; custom type 8 and GT-1000 type 9 are accepted even though they cannot fit this 7-bit mask |
 | 4 | Output mask | Available output bits |
 | 5 | Preset-store schema | Current persistent MIDI-preset schema version |
 | 6 | Firmware major | Decimal version component |
@@ -945,6 +958,24 @@ Success payload, 18 bytes:
 ENABLED MOUNTED TX_QUEUED:u14 TX_WRITTEN:u14 TX_PACKET:u14
 TX_DROPPED:u14 RX_PACKET:u14 RX_QUEUED:u14 RX_DROPPED:u14 SEND_FAIL:u14
 ```
+
+### 14.3a GET_USB_HOST_DESC (`2D`)
+
+Diagnostic builds only (`python tools/nexfoot.py build --usb1-diag`); other
+builds reply `UNSUPPORTED`. Reads the capture made when a device last
+enumerated on the USB-A (full-speed) host port.
+
+Request payload: `OFFSET:u14`. Success payload:
+
+```text
+TOTAL:u14 OFFSET:u14 COUNT [HI LO] x COUNT
+```
+
+`COUNT` is at most 11; each byte is sent as two nibbles. Capture layout
+(version 1): `VERSION ATTEMPTS STAGE STAGE_RET PARSER_RET DEV_LEN`, an 18-byte
+device descriptor, `wTotalLength` and captured length (little-endian u16), then
+up to 256 configuration-descriptor bytes. `tools/nexfoot_usb1_diag.py` reads and
+decodes it.
 
 ### 14.4 GET_LED_STATE (`29`)
 

@@ -12,6 +12,7 @@
 #include "md400_display.h"
 #include "nexfoot_ui.h"
 #include "md400_ms32.h"
+#include "gt1000_proto.h"
 
 #define MD400_LCD_CS        IO_PORTB_05
 #define MD400_LCD_CLK       IO_PORTB_06
@@ -137,6 +138,7 @@ enum {
     MD400_DISPLAY_MSG_OFF = 6,
     MD400_DISPLAY_MSG_NOTE_OFF = 7,
     MD400_DISPLAY_MSG_CUSTOM = 8,
+    MD400_DISPLAY_MSG_GT1000 = 9,
 };
 
 static const u8 md400_display_edit_type_order[] = {
@@ -147,6 +149,7 @@ static const u8 md400_display_edit_type_order[] = {
     MD400_DISPLAY_MSG_PITCH,
     MD400_DISPLAY_MSG_PRESSURE,
     MD400_DISPLAY_MSG_SYSEX,
+    MD400_DISPLAY_MSG_GT1000,
     MD400_DISPLAY_MSG_OFF,
 };
 
@@ -1183,6 +1186,8 @@ static const char *md400_display_msg_type_label(u8 type)
         return "N-OFF";
     case MD400_DISPLAY_MSG_CUSTOM:
         return "CUSTOM";
+    case MD400_DISPLAY_MSG_GT1000:
+        return "GT";
     default:
         break;
     }
@@ -1203,6 +1208,15 @@ static u8 md400_display_format_msg(int msg, char *out)
 
     type = md400_display_msg_type(msg);
     value = msg & 0x7f;
+    if (type == MD400_DISPLAY_MSG_GT1000) {
+        /* GT-1000 parameter: show its short name (<= 7 chars). */
+        label = gt1000_param_name(value);
+        for (i = 0; label[i] && (len < 8); i++) {
+            out[len++] = label[i];
+        }
+        out[len] = 0;
+        return len;
+    }
     label = md400_display_msg_type_label(type);
     for (i = 0; label[i] && (len < 5); i++) {
         out[len++] = label[i];
@@ -1326,6 +1340,14 @@ static u8 md400_display_format_play_prefix(int msg, char *out, u8 max_len)
 
     type = md400_display_msg_type(msg);
     value = msg & 0x7f;
+    if (type == MD400_DISPLAY_MSG_GT1000) {
+        label = gt1000_param_name(value);
+        for (i = 0; label[i] && ((len + 1) < max_len); i++) {
+            out[len++] = label[i];
+        }
+        out[len] = 0;
+        return len;
+    }
     label = md400_display_msg_type_label(type);
     for (i = 0; label[i] && ((len + 1) < max_len); i++) {
         out[len++] = label[i];
@@ -1468,8 +1490,22 @@ static void md400_display_value_cache_store(u8 index, const char *text,
 
 static u8 md400_display_format_role_value(u8 index, int value, char *out);
 
+/* Message page: TYPE row 0 selects GT-1000, so the NUM row (DATA1) is a
+ * GT-1000 parameter index and is drawn as the parameter name. */
+static u8 md400_display_row_is_gt1000_param(u8 index)
+{
+    return (index < 4) && (md400_ui_mode == MD400_LCD_MODE_EDIT) &&
+           (md400_ui_row_role[index] == MD400_DISPLAY_ROLE_EDIT_DATA1) &&
+           (md400_ui_row_role[0] == MD400_DISPLAY_ROLE_EDIT_TYPE) &&
+           (md400_display_edit_type_from_selector(
+                md400_ui_row_value[0] & 0x7f) == MD400_DISPLAY_MSG_GT1000);
+}
+
 static u8 md400_display_value_style(u8 index)
 {
+    if (md400_display_row_is_gt1000_param(index)) {
+        return MD400_LCD_VALUE_STYLE_FONT;
+    }
     if ((index < 4) && (md400_ui_mode == MD400_LCD_MODE_EDIT) &&
         ((md400_ui_row_role[index] == MD400_DISPLAY_ROLE_EDIT_TYPE) ||
          (md400_ui_row_role[index] == MD400_DISPLAY_ROLE_EDIT_BEHAVIOR) ||
@@ -1894,12 +1930,15 @@ static u8 md400_display_format_role_value(u8 index, int value, char *out)
         if (role == MD400_DISPLAY_ROLE_EDIT_TYPE) {
             static const char *type_names[] = {
                 "CC", "PC", "NOTE/ON", "PITCH", "PRESS", "SYSEX", "OFF", "NOTE/OFF",
+                "CUSTOM", "GT-1000",
             };
             value &= 0x7f;
             value = md400_display_edit_type_from_selector(value);
             if (value < sizeof(type_names) / sizeof(type_names[0])) {
                 return md400_display_copy_text(out, type_names[value]);
             }
+        } else if (md400_display_row_is_gt1000_param(index)) {
+            return md400_display_copy_text(out, gt1000_param_name(value & 0x7f));
         } else if (role == MD400_DISPLAY_ROLE_EDIT_BEHAVIOR) {
             value &= 0x7f;
             if (md400_display_edit_page_is_rotate()) {

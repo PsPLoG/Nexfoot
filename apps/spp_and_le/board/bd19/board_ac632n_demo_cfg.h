@@ -33,6 +33,14 @@
 #define CONFIG_MD400_MS32_ENCODER_ENABLE            1
 #define CONFIG_MD400_UART_MIDI_BRIDGE_ENABLE        0
 #define CONFIG_MD400_MIDI_OUT_ENABLE                1
+// GT-1000/GT-1000CORE on USB1 host: identity probe, editor streaming mode and
+// parameter mirror for footswitch/knob sync. Needs the USB1 host MIDI path.
+#define CONFIG_MD400_GT1000_SYNC_ENABLE             CONFIG_MD400_USB1_HOST_MIDI_ENABLE
+// Diagnostic build (`nexfoot.py build --usb1-diag`): keep the raw descriptors
+// of the device on USB1 and serve them with NanoBridge GET_USB_HOST_DESC.
+#ifndef CONFIG_MD400_USB1_DESC_DIAG_ENABLE
+#define CONFIG_MD400_USB1_DESC_DIAG_ENABLE          0
+#endif
 #define CONFIG_MD400_ENCODER_CC_ONLY_TEST           0
 #define CONFIG_MD400_USB_EARLY_START                1
 #define CONFIG_MD400_DISPLAY_ENABLE                 1

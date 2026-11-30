@@ -148,8 +148,13 @@ def build(args):
     # Explicit targets skip 'all' and its inherited programmer post-script.
     # Keep pre-build sequential because the generated linker/config files
     # must exist before compiling and linking.
+    extra_cflags = []
     if args.web_boot:
-        make_args += ["USER_EXTRA_CFLAGS=-DNEXFOOT_WEB_BOOT"]
+        extra_cflags.append("-DNEXFOOT_WEB_BOOT")
+    if args.usb1_diag:
+        extra_cflags.append("-DCONFIG_MD400_USB1_DESC_DIAG_ENABLE=1")
+    if extra_cflags:
+        make_args += ["USER_EXTRA_CFLAGS=" + " ".join(extra_cflags)]
     compile_run([make, "-C", target, "pre_build"] + make_args)
     compile_run([make, "-C", target, "-j", str(args.jobs), "../../../../cpu/bd19/tools/sdk.elf"] + make_args)
     image = extract_and_pack(objcopy, compile_run)
@@ -164,7 +169,7 @@ def build(args):
     metadata = {"sourceSha256": source_hash.hexdigest(), "firmwareVersion": firmware_version,
                 "compilerSha256": compiler_hash, "compilerContainerId": container_id,
                 "elfSha256": digest((STAGE / "cpu/bd19/tools/sdk.elf").read_bytes()), "offlinePackaging": True}
-    version = args.version or firmware_version + "-community"
+    version = args.version or firmware_version + ("-usb1diag" if args.usb1_diag else "-community")
     out = Path(args.output) if args.output else ROOT / "dist" / f"nexfoot-{version}.nexfoot"
     if args.web_boot:
         from nexfoot_web_package import write_web_package
@@ -201,6 +206,8 @@ def main():
     b.add_argument("--version", help="package label; default is firmware-version-community")
     b.add_argument("--output")
     b.add_argument("--web-boot", help="bench WebHID boot artifact")
+    b.add_argument("--usb1-diag", action="store_true",
+                   help="diagnostic build: serve USB1 device descriptors over NanoBridge")
     b.add_argument("--jobs", type=int, default=4)
     i = sub.add_parser("inspect", help="validate a community package without opening hardware")
     i.add_argument("package", type=Path)

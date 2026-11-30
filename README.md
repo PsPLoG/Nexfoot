@@ -63,4 +63,5 @@ already be in UBOOT.
 - [Recovery boot and reference files](recovery/README.md)
 - [ENC Control Protocol](docs/enc-control-protocol.md)
 - [USB/BLE NanoBridge SysEx API](NEXFOOT_SYSEX_API.md)
+- [GT-1000 integration and USB audio feasibility](docs/gt1000.md)
 - [Contributing](CONTRIBUTING.md)
