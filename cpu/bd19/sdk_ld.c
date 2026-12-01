@@ -344,10 +344,11 @@ SECTIONS
 		/* *(movable.slot.*) */
 	/* } >ram0 */
     /* .nv_bss placed BEFORE .data_code so NVRAM stays under NVRAM_LIMIT
-     * (0xbb00). .data_code is ordinary RAM-resident code with no fixed-address
-     * contract (overlay bank code and the heap already live above 0xbb00);
-     * enabling RCSP (JL-OTA) adds ~0x104 bytes of RAM statics that overflow
-     * the old order. */
+     * (0xbb00). .data_code must ALSO end below NVRAM_LIMIT (asserted below):
+     * it holds the flash, low-power and BT controller RAM code, and the
+     * maskrom uses the area above while waking from BLE sniff sleep. Only
+     * the heap may live above 0xbb00. Enabling RCSP (JL-OTA) adds ~0x104
+     * bytes of RAM statics that overflow the old order. */
     .nv_bss ALIGN(32) :
 	{
 		NVRAM_DATA_START = .;
@@ -618,6 +619,10 @@ SECTIONS
 
 	data_code_pc_limit_end = .;
 	__report_overlay_end = .;
+	/* RAM-resident code (flash, power and BT controller routines) must end
+	 * below the maskrom area. Past it, the chip hangs waking from BLE sniff
+	 * sleep and the watchdog resets it as soon as a BLE link is up. */
+	ASSERT(data_code_pc_limit_end <= NVRAM_LIMIT, "RAM code crosses NVRAM_LIMIT: trim .bss/.data or move buffers to the heap")
 
 	_HEAP_BEGIN = . ;
 	_HEAP_END = RAM0_END;
@@ -677,6 +682,12 @@ _MALLOC_SIZE = _HEAP_END - _HEAP_BEGIN;
 PROVIDE(MALLOC_SIZE = _HEAP_END - _HEAP_BEGIN);
 
 /* ASSERT(MALLOC_SIZE  >= 0x8000, "heap space too small !") */
+/* The heap is also the pool of 128-byte pages that back task stacks on a
+ * context switch. With a BLE link up only ~10 pages stay free; the ROM
+ * allocator halts the chip (watchdog reset) when it runs out. 0x4200 is the
+ * last heap size measured stable with artwork, BLE and rapid redraws. Put
+ * new buffers in the heap at init or share an idle one; do not lower this. */
+ASSERT(_MALLOC_SIZE >= 0x4200, "heap/page pool below 0x4200: BLE + redraws can exhaust pages and freeze the chip")
 
 //============================================================//
 //=== report section info begin:

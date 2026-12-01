@@ -72,6 +72,7 @@ enum {
 };
 
 void md400_display_test_init(void);
+void md400_display_art_changed(void);
 void md400_display_encoder_update(u8 encoder, int value, u8 pressed);
 void md400_display_perform_assignments_update(const int *rotate_msg,
                                               const int *press_msg);
@@ -89,10 +90,13 @@ void md400_display_show_save_check(void);
 #define MD400_THEME_TARGET_TOP_BAR 4
 #define MD400_THEME_TARGET_BG      5
 #define MD400_THEME_TARGET_COUNT   6
+#define MD400_THEME_TARGET_IMAGE   MD400_THEME_TARGET_COUNT
+#define MD400_THEME_MENU_TARGET_COUNT (MD400_THEME_TARGET_COUNT + 1)
 #define MD400_THEME_STYLE_AUTO     0 /* GT-1000 cards as effect cards */
 #define MD400_THEME_STYLE_CLASSIC  1 /* every card as a plain value card */
 #define MD400_THEME_STYLE_MINIMAL  2 /* dark cards, coloured outline and text */
-#define MD400_THEME_STYLE_COUNT    3
+#define MD400_THEME_STYLE_CLEAR    3 /* MINIMAL layout with artwork behind values */
+#define MD400_THEME_STYLE_COUNT    4
 #define MD400_THEME_BRIGHT_MIN     1
 #define MD400_THEME_BRIGHT_MAX     10 /* x10 % */
 typedef struct {
@@ -101,12 +105,14 @@ typedef struct {
     u8 brightness;
 } md400_theme_t;
 void md400_display_theme_set(const md400_theme_t *theme);
+void md400_display_background_set(u8 enabled);
 u8 md400_display_theme_color_count(void);
 /* Theme settings page roles: TARGET, COLOR (of that target), STYLE, LIGHT. */
 #define MD400_DISPLAY_ROLE_THEME_TARGET 0x50
 #define MD400_DISPLAY_ROLE_THEME_COLOR  0x51
 #define MD400_DISPLAY_ROLE_THEME_STYLE  0x52
 #define MD400_DISPLAY_ROLE_THEME_BRIGHT 0x53
+#define MD400_DISPLAY_ROLE_THEME_IMAGE  0x54
 /* Bit n set: card n's switch is on (GT-1000 mirror or toggle LED). */
 void md400_display_card_state_update(u8 mask);
 /* Raw GT-1000 TYPE value of each card's block (0xff = unknown). */
@@ -119,6 +125,7 @@ void md400_display_pedal_cal_update(u8 state, u8 raw8, u8 min8, u8 max8,
 /* top-bar BT indicator: 0 = off (gray), 1 = on/advertising (blinks), 2 = connected (solid) */
 void md400_display_bt_state_update(u8 state);
 u8 md400_display_snapshot(u8 *payload, u8 max_len);
+void md400_display_page_stats(u16 *out); /* free allocator pages: now, minimum */
 u8 md400_display_pixel_capture_request(void);
 
 /* DAW view (RAM only), driven by NanoBridge DAW_MODE / DAW_UPDATE. */

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexfoot 이미지 스튜디오</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <div><span class="brand">NEXFOOT</span><h1>이미지 스튜디오</h1></div>
+    <div class="device"><span id="device">USB 연결 대기</span><button id="connect" type="button">기기 연결</button></div>
+  </header>
+  <div class="layout">
+    <section class="panel editor" aria-label="이미지 설정">
+      <h2>이미지 위치</h2>
+      <div id="slots" class="slots" role="group" aria-label="이미지 위치"></div>
+      <label class="file">
+        <span>이미지 선택</span>
+        <small id="fileHelp">PNG, JPEG, WebP 또는 GIF</small>
+        <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+      </label>
+      <div class="controls">
+        <label>저장 해상도<select id="scale"><option value="1">원래 크기</option><option value="2" selected>1/2 크기</option><option value="4">1/4 크기</option></select></label>
+        <label>최대 색상 수<select id="colors"><option value="32">32색</option><option value="16" selected>16색</option><option value="8">8색</option><option value="4">4색</option></select></label>
+      </div>
+      <label class="header-option" id="headerControl" hidden><input id="includeHeader" type="checkbox"> 메인 배경을 헤더까지 채우기</label>
+      <label class="frame-count" id="frameControl">GIF 최대 프레임<select id="frames"><option value="24">24</option><option value="16" selected>16</option><option value="8">8</option><option value="4">4</option><option value="1">1 (정지 이미지)</option></select></label>
+      <div class="actions"><button id="remove" type="button" class="quiet">이 이미지 지우기</button><button id="undo" type="button" class="quiet">변경 취소</button></div>
+    </section>
+    <section class="panel preview" aria-labelledby="previewTitle">
+      <div class="preview-heading">
+        <h2 id="previewTitle">첫 MIDI 화면 미리보기</h2>
+        <div class="preview-options">
+          <label>화면 예시<select id="previewMode"><option value="0">MIDI</option><option value="1" selected>GTX</option></select></label>
+          <label>스타일<select id="previewStyle"><option value="0">AUTO</option><option value="1">MINIMAL</option><option value="2">CLASSIC</option><option value="3">CLEAR</option></select></label>
+        </div>
+      </div>
+      <div class="preview-window">
+        <canvas id="preview" width="320" height="176" role="img" aria-label="이미지를 적용한 첫 MIDI 화면"></canvas>
+        <p id="previewError" hidden>화면 미리보기를 불러오지 못했어요.</p>
+      </div>
+      <p class="preview-note">라벨과 노브 값은 예시입니다.</p>
+      <p id="details" class="details"></p>
+      <div class="space"><label for="usage">기기 저장 공간</label><output id="total"></output></div>
+      <progress id="usage" max="8176" value="0"></progress>
+      <p id="remaining" class="details"></p>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+      <button id="upload" type="button" disabled>변경 내용 업로드</button>
+    </section>
+  </div>
+</main>
+<script type="module" src="studio.mjs"></script>
+</body>
+</html>

@@ -15,11 +15,13 @@ Windows needs Visual Studio Build Tools (cl.exe). Elsewhere, cc/gcc/clang is use
 import argparse
 import functools
 import http.server
+import itertools
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -29,9 +31,10 @@ ROOT = Path(__file__).resolve().parent.parent
 SIM = ROOT / "tools" / "display_sim"
 APP = ROOT / "apps" / "spp_and_le" / "examples" / "trans_data"
 OUT = SIM / "build"
-SOURCES = [SIM / "sim.c", SIM / "scenarios.c", APP / "md400_display.c", APP / "gt1000_proto.c"]
+SOURCES = [SIM / "sim.c", SIM / "scenarios.c", APP / "md400_display.c",
+           APP / "gt1000_proto.c", APP / "md400_art.c"]
 WATCH = SOURCES + [APP / "md400_display.h", APP / "nexfoot_ui.h", APP / "gt1000_proto.h",
-                   SIM / "sim_scenarios.h", SIM / "include" / "sim_sdk.h"]
+                   APP / "md400_art.h", SIM / "sim_scenarios.h", SIM / "include" / "sim_sdk.h"]
 EXE = OUT / ("nexfoot_display_sim.exe" if os.name == "nt" else "nexfoot_display_sim")
 
 
@@ -77,7 +80,7 @@ def scenarios() -> list[tuple[str, str]]:
     return [tuple(line.split("\t", 1)) for line in out.splitlines() if "\t" in line]
 
 
-def bmp_to_png(bmp: Path, png: Path) -> None:
+def bmp_pixels(bmp: Path) -> tuple[int, int, list[bytes]]:
     data = bmp.read_bytes()
     offset, width, height = struct.unpack_from("<I", data, 10)[0], *struct.unpack_from("<ii", data, 18)
     stride = (width * 3 + 3) & ~3
@@ -87,13 +90,57 @@ def bmp_to_png(bmp: Path, png: Path) -> None:
         line = data[offset + src * stride: offset + src * stride + width * 3]
         rgb = bytearray(width * 3)
         rgb[0::3], rgb[1::3], rgb[2::3] = line[2::3], line[1::3], line[0::3]
-        rows.append(b"\x00" + bytes(rgb))
+        rows.append(bytes(rgb))
+    return width, abs(height), rows
 
+
+def write_png(png: Path, width: int, height: int, rows: list[bytes], alpha: bool = False) -> None:
     def chunk(tag: bytes, body: bytes) -> bytes:
         return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
 
-    png.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, abs(height), 8, 2, 0, 0, 0))
-                    + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+    header = struct.pack(">IIBBBBB", width, height, 8, 6 if alpha else 2, 0, 0, 0)
+    pixels = b"".join(b"\x00" + row for row in rows)
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                    + chunk(b"IDAT", zlib.compress(pixels, 9)) + chunk(b"IEND", b""))
+
+
+def render_studio_template() -> None:
+    """Capture the base screen and the display pixels drawn above custom artwork."""
+    build()
+    template = []
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        bmp = Path(tmp) / "frame.bmp"
+        # Row order matches the mode and style option values in Image Studio.
+        for mode, style in itertools.product(("midi", "gtx"), ("auto", "minimal", "classic", "clear")):
+            captures = []
+            for art in ("base", "black", "white"):
+                subprocess.run([str(EXE), str(bmp), "--studio-frame", mode, style, art], check=True)
+                width, height, rows = bmp_pixels(bmp)
+                if (width, height) != (320, 176):
+                    raise RuntimeError("Image Studio template requires a 320 × 176 screen")
+                captures.append(rows)
+            for y, (base, black, white) in enumerate(zip(*captures)):
+                opaque = bytearray()
+                overlay = bytearray()
+                for x in range(width):
+                    i = x * 3
+                    opaque += base[i:i + 3] + b"\xff"
+                    dark = black[i:i + 3]
+                    light = white[i:i + 3]
+                    if dark == light:
+                        overlay += dark + b"\xff"
+                    elif dark == bytes(3) and light == b"\xff" * 3:
+                        overlay += bytes(4)
+                    else:
+                        # CLEAR draws the base panel colour at 25% alpha. The browser
+                        # blends at 8-bit precision while the LCD rounds to RGB565.
+                        if y < 28 or style != "clear" or not all(180 <= b - a <= 200 for a, b in zip(dark, light)):
+                            raise RuntimeError(f"Unexpected alpha in {mode}/{style} at {x},{y}")
+                        overlay += base[i:i + 3] + b"\x40"
+                template.append(bytes(opaque + overlay))
+    target = ROOT / "tools" / "art_studio" / "lcd-template.png"
+    write_png(target, 640, len(template), template, alpha=True)
+    print(f"Image Studio template -> {target}")
 
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -127,7 +174,7 @@ def render(names: list[str]) -> None:
     for name, description in chosen:
         bmp, png = OUT / f"{name}.bmp", OUT / f"{name}.png"
         subprocess.run([str(EXE), str(bmp), name], check=True)
-        bmp_to_png(bmp, png)
+        write_png(png, *bmp_pixels(bmp))
         bmp.unlink()
         figures.append(f'<figure><div class="bezel"><img src="{name}.png?{time.time():.0f}" alt="{name}"></div>'
                        f"<figcaption><b>{name}</b> <span>{description}</span></figcaption></figure>")
@@ -150,8 +197,12 @@ def main() -> None:
     parser.add_argument("scenarios", nargs="*")
     parser.add_argument("--watch", action="store_true", help="re-render when a source file changes")
     parser.add_argument("--serve", type=int, metavar="PORT", help="serve the gallery on 127.0.0.1:PORT")
+    parser.add_argument("--studio-template", action="store_true", help="regenerate the Image Studio LCD template")
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
+    if args.studio_template:
+        render_studio_template()
+        return
     render(args.scenarios)
     if args.serve:
         serve(args.serve)

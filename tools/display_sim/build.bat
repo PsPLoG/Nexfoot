@@ -10,5 +10,5 @@ call "%VCVARS%" >nul || exit /b 1
 set APP=%~dp0..\..\apps\spp_and_le\examples\trans_data
 cl /nologo /std:c11 /W3 /wd4244 /wd4267 /wd4018 /wd4146 /wd4334 /D_CRT_SECURE_NO_WARNINGS ^
    /I"%~dp0include" /I"%APP%" /Fo"%OUT%\\" /Fe"%OUT%\nexfoot_display_sim.exe" ^
-   "%~dp0sim.c" "%~dp0scenarios.c" "%APP%\md400_display.c" "%APP%\gt1000_proto.c"
+   "%~dp0sim.c" "%~dp0scenarios.c" "%APP%\md400_display.c" "%APP%\gt1000_proto.c" "%APP%\md400_art.c"
 exit /b %ERRORLEVEL%

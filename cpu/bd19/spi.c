@@ -257,9 +257,17 @@ u32 spi_get_baud(spi_dev spi)
 static int __spi_wait_ok(spi_dev spi, u32 n)
 {
     u8 id = spi_get_info_id(spi);
-    u32 baud = spi_get_info_clock(spi);
-    baud = clk_get("spi") / baud - 1;
-    u32 retry = baud * (clk_get("sys") / clk_get("spi")) * 8 * n * 5;  //500% spi baudate
+    u32 spi_clk = clk_get("spi");
+    u32 divider = spi_clk / spi_get_info_clock(spi);
+    u32 ratio = clk_get("sys") / spi_clk;
+    u32 retry;
+
+    /* The SDK formula used (divider - 1), which is 0 when the SPI runs at
+     * its source clock (the 48 MHz LCD). --retry then wrapped to 2^32, so a
+     * transfer that never raised PND could never time out. */
+    if (!divider) divider = 1;
+    if (!ratio) ratio = 1;
+    retry = divider * ratio * 8 * n * 5 + 10000;  //500% spi baudate
 
     while (!spi_pnd(spi_regs[id])) {
         __asm__ volatile("nop");

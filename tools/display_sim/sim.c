@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include "sim_sdk.h"
 #include "md400_display.h"
+#include "md400_art.h"
 #include "md400_ms32.h"
 #include "sim_scenarios.h"
 
@@ -26,6 +27,38 @@
 
 static u16 sim_fb[SIM_H][SIM_W];
 static int sim_verbose;
+
+/* Mock only the image partition. Other flash addresses are never writable. */
+static uint8_t sim_art_flash[MD400_ART_BANK * 2];
+
+int norflash_read(void *device, void *data, uint32_t count, uint32_t address)
+{
+    (void)device;
+    if (address < MD400_ART_BASE || address - MD400_ART_BASE > sizeof(sim_art_flash) ||
+        count > sizeof(sim_art_flash) - (address - MD400_ART_BASE)) return -1;
+    memcpy(data, sim_art_flash + (address - MD400_ART_BASE), count);
+    return (int)count;
+}
+
+int norflash_write(void *device, const void *data, uint32_t count, uint32_t address)
+{
+    const uint8_t *p = data;
+    uint32_t i;
+    (void)device;
+    if (address < MD400_ART_BASE || address - MD400_ART_BASE > sizeof(sim_art_flash) ||
+        count > sizeof(sim_art_flash) - (address - MD400_ART_BASE)) return -1;
+    for (i = 0; i < count; i++) sim_art_flash[address - MD400_ART_BASE + i] &= p[i];
+    return (int)count;
+}
+
+int norflash_ioctl(void *device, uint32_t cmd, uint32_t address)
+{
+    (void)device;
+    if (cmd != 200 || address < MD400_ART_BASE || address % 4096 ||
+        address - MD400_ART_BASE > sizeof(sim_art_flash) - 4096) return -1;
+    memset(sim_art_flash + (address - MD400_ART_BASE), 255, 4096);
+    return 0;
+}
 
 /* ---- ST7789 ---------------------------------------------------------- */
 static struct {
@@ -261,6 +294,19 @@ static void put32(FILE *f, u32 v)
     fputc((int)((v >> 24) & 0xff), f);
 }
 
+u32 sim_frame_checksum(void)
+{
+    u32 hash = 2166136261u;
+    int x, y;
+
+    for (y = 0; y < SIM_H; y++) {
+        for (x = 0; x < SIM_W; x++) {
+            hash = (hash ^ sim_fb[y][x]) * 16777619u;
+        }
+    }
+    return hash;
+}
+
 static int write_bmp(const char *path)
 {
     FILE *f = fopen(path, "wb");
@@ -295,6 +341,14 @@ int main(int argc, char **argv)
 {
     const sim_scenario_t *s;
 
+    if (argc >= 6 && !strcmp(argv[2], "--studio-frame")) {
+        if ((argc != 6 && (argc != 7 || strcmp(argv[6], "--background-off"))) ||
+            !sim_studio_frame(argv[3], argv[4], argv[5], argc == 6)) {
+            fprintf(stderr, "invalid Image Studio mode, style, or art bundle\n");
+            return 2;
+        }
+        return write_bmp(argv[1]) ? 1 : 0;
+    }
     if ((argc >= 2) && !strcmp(argv[1], "--list")) {
         for (s = sim_scenarios; s->name; s++) {
             fprintf(stdout, "%s\t%s\n", s->name, s->description);

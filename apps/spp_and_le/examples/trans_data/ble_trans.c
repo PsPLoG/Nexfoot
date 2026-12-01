@@ -47,6 +47,7 @@
 #include "md400_preset_storage.h"
 #include "md400_flash_store.h"
 #include "gt1000_proto.h"
+#include "md400_art.h"
 
 #ifndef CONFIG_MD400_GT1000_SYNC_ENABLE
 #define CONFIG_MD400_GT1000_SYNC_ENABLE 0
@@ -138,6 +139,28 @@ extern u8 usb1_host_mounted;
 #endif
 #if !CONFIG_MD400_APPLICATION_LOG_ENABLE
 #define printf(...) do { } while (0)
+#endif
+
+#if !TCFG_UART0_ENABLE
+/* The SDK libraries print through weak printf/putchar/log_putbyte into
+ * UART0, which production never initializes. A BT-stack log printed under
+ * load (e.g. while artwork kept app_core busy) then spun on the dead UART
+ * with interrupts off until the watchdog reset the chip. Swallow it. */
+int (printf)(const char *format, ...)
+{
+    (void)format;
+    return 0;
+}
+
+int (putchar)(int c)
+{
+    return c;
+}
+
+void log_putbyte(char c)
+{
+    (void)c;
+}
 #endif
 
 /* All product VM mutations are serialized on app_core through Q_CALLBACK.
@@ -582,6 +605,7 @@ u16 trans_comm_connected_handle_get(void)
 #define MD400_VM_PEDAL_MODE_ID 105
 #define MD400_VM_PEDAL_CAL_ID  106
 #define MD400_VM_THEME_ID      107
+#define MD400_VM_BACKGROUND_ID 108
 
 enum {
     MD400_PEDAL_MODE_EXP = 0,
@@ -654,6 +678,8 @@ typedef struct {
 
 /* Main-page theme (THEME edit page), stored in VM. */
 #define MD400_THEME_RECORD_VERSION 1
+#define MD400_THEME_DIRTY_APPEARANCE BIT(0)
+#define MD400_THEME_DIRTY_IMAGE BIT(1)
 typedef struct {
     u8 magic[4];   /* M D 4 T */
     u8 version;
@@ -664,11 +690,13 @@ static md400_theme_t md400_theme_state = {
     {0, 0, 0, 0, 0, 0}, MD400_THEME_STYLE_AUTO, MD400_THEME_BRIGHT_MAX
 };
 static u8 md400_theme_target;  /* THEME page cursor, not stored */
+static u8 md400_theme_background = 1;
 static u8 md400_theme_dirty;
 
 static void md400_theme_load(void)
 {
     md400_theme_record_t rec;
+    u8 image[5];
 
     if ((syscfg_read(MD400_VM_THEME_ID, &rec, sizeof(rec)) == (int)sizeof(rec)) &&
         (rec.magic[0] == 'M') && (rec.magic[1] == 'D') &&
@@ -676,23 +704,30 @@ static void md400_theme_load(void)
         (rec.version == MD400_THEME_RECORD_VERSION)) {
         md400_theme_state = rec.theme;
     }
+    if (syscfg_read(MD400_VM_BACKGROUND_ID, image, sizeof(image)) == (int)sizeof(image) &&
+        !memcmp(image, "MD4I", 4) && image[4] <= 1) {
+        md400_theme_background = image[4];
+    }
     md400_display_theme_set(&md400_theme_state);
+    md400_display_background_set(md400_theme_background);
 }
 
-static void md400_theme_save_now(void)
+static void md400_theme_save_now(u8 dirty)
 {
-    md400_theme_record_t rec;
-    int ret;
-
-    rec.magic[0] = 'M';
-    rec.magic[1] = 'D';
-    rec.magic[2] = '4';
-    rec.magic[3] = 'T';
-    rec.version = MD400_THEME_RECORD_VERSION;
-    rec.theme = md400_theme_state;
-    ret = syscfg_write(MD400_VM_THEME_ID, &rec, sizeof(rec));
-    if (ret != (int)sizeof(rec)) {
-        printf("[NEXFOOT_THEME] store fail ret=%d\r\n", ret);
+    if (dirty & MD400_THEME_DIRTY_APPEARANCE) {
+        md400_theme_record_t rec = {{'M', 'D', '4', 'T'}, MD400_THEME_RECORD_VERSION,
+                                    md400_theme_state};
+        int ret = syscfg_write(MD400_VM_THEME_ID, &rec, sizeof(rec));
+        if (ret != (int)sizeof(rec)) {
+            printf("[NEXFOOT_THEME] store fail ret=%d\r\n", ret);
+        }
+    }
+    if (dirty & MD400_THEME_DIRTY_IMAGE) {
+        u8 image[5] = {'M', 'D', '4', 'I', md400_theme_background};
+        int ret = syscfg_write(MD400_VM_BACKGROUND_ID, image, sizeof(image));
+        if (ret != (int)sizeof(image)) {
+            printf("[NEXFOOT_THEME] background store fail ret=%d\r\n", ret);
+        }
     }
 }
 
@@ -2130,6 +2165,12 @@ enum {
     MD400_NB_CMD_DAW_DRAW = 0x50,      /* fire and forget, USB only; see md400_display.c */
     MD400_NB_EVENT_STATE = 0x60,
     MD400_NB_CMD_OTA_BEGIN_BLE  = 0x51,  /* arm pure-BLE JL RCSP OTA boot */
+    MD400_NB_CMD_ART_INFO      = 0x61,
+    MD400_NB_CMD_ART_READ      = 0x62,
+    MD400_NB_CMD_ART_BEGIN     = 0x63,
+    MD400_NB_CMD_ART_WRITE     = 0x64,
+    MD400_NB_CMD_ART_COMMIT    = 0x65,
+    MD400_NB_CMD_ART_PAGES     = 0x66,  /* free 128-byte allocator pages: now, minimum */
     MD400_NB_CMD_WDT_TEST       = 0x7C,  /* debug build only: force watchdog reset */
     MD400_NB_CMD_DETACH_WEB     = 0x7D,
     MD400_NB_CMD_DETACH_UPDATE  = 0x7E,
@@ -7967,14 +8008,15 @@ static u8 md400_edit_page_is_theme(void)
 /* Save the theme once the THEME page is left (not on every detent). */
 static void md400_theme_save_if_dirty(void)
 {
-    if (!md400_theme_dirty) {
+    u8 dirty = md400_theme_dirty;
+    if (!dirty) {
         return;
     }
     md400_theme_dirty = 0;
     if (md400_persist_in_task) {
-        md400_theme_save_now();
-    } else if (md400_persist_submit(MD400_PERSIST_MSG_THEME, 0, 0)) {
-        md400_theme_dirty = 1;
+        md400_theme_save_now(dirty);
+    } else if (md400_persist_submit(MD400_PERSIST_MSG_THEME, dirty, 0)) {
+        md400_theme_dirty |= dirty;
     }
 }
 
@@ -7997,17 +8039,23 @@ static void md400_theme_apply_encoder(u8 editor_encoder, u8 value, u8 event)
     switch (editor_encoder) {
     case 1:
         md400_theme_target = md400_theme_step(md400_theme_target,
-                                              MD400_THEME_TARGET_COUNT, value, event);
+                                              MD400_THEME_MENU_TARGET_COUNT, value, event);
         break;
     case 2:
-        t->color[md400_theme_target] =
-            md400_theme_step(t->color[md400_theme_target],
-                             md400_display_theme_color_count(), value, event);
-        md400_theme_dirty = 1;
+        if (md400_theme_target == MD400_THEME_TARGET_IMAGE) {
+            md400_theme_background = md400_theme_step(md400_theme_background, 2, value, event);
+            md400_theme_dirty |= MD400_THEME_DIRTY_IMAGE;
+            md400_display_background_set(md400_theme_background);
+        } else {
+            t->color[md400_theme_target] =
+                md400_theme_step(t->color[md400_theme_target],
+                                 md400_display_theme_color_count(), value, event);
+            md400_theme_dirty |= MD400_THEME_DIRTY_APPEARANCE;
+        }
         break;
     case 3:
         t->style = md400_theme_step(t->style, MD400_THEME_STYLE_COUNT, value, event);
-        md400_theme_dirty = 1;
+        md400_theme_dirty |= MD400_THEME_DIRTY_APPEARANCE;
         break;
     case 4:
         level = t->brightness;
@@ -8024,15 +8072,16 @@ static void md400_theme_apply_encoder(u8 editor_encoder, u8 value, u8 event)
             level = MD400_THEME_BRIGHT_MAX;
         }
         t->brightness = level;
-        md400_theme_dirty = 1;
+        md400_theme_dirty |= MD400_THEME_DIRTY_APPEARANCE;
         break;
     default:
         return;
     }
     md400_display_theme_set(t);
     md400_ui_display_sync();
-    printf("[NEXFOOT_THEME] target=%u color=%u style=%u light=%u\r\n",
-           (unsigned)md400_theme_target, (unsigned)t->color[md400_theme_target],
+    printf("[NEXFOOT_THEME] target=%u value=%u style=%u light=%u\r\n",
+           (unsigned)md400_theme_target, (unsigned)(md400_theme_target == MD400_THEME_TARGET_IMAGE ?
+               md400_theme_background : t->color[md400_theme_target]),
            (unsigned)t->style, (unsigned)t->brightness);
 }
 
@@ -8689,18 +8738,20 @@ static void md400_ui_display_sync(void)
     }
 
     if (md400_edit_page_is_theme()) {
+        u8 image = md400_theme_target == MD400_THEME_TARGET_IMAGE;
+        u8 role = image ? MD400_DISPLAY_ROLE_THEME_IMAGE : MD400_DISPLAY_ROLE_THEME_COLOR;
         row0 = md400_theme_target;
-        row1 = md400_theme_state.color[md400_theme_target];
+        row1 = image ? md400_theme_background : md400_theme_state.color[md400_theme_target];
         row2 = md400_theme_state.style;
         row3 = md400_theme_state.brightness;
         md400_display_ui_update_roles(MD400_UI_MODE_EDIT, row0, row1, row2, row3,
                                       MD400_DISPLAY_ROLE_THEME_TARGET,
-                                      MD400_DISPLAY_ROLE_THEME_COLOR,
+                                      role,
                                       MD400_DISPLAY_ROLE_THEME_STYLE,
                                       MD400_DISPLAY_ROLE_THEME_BRIGHT);
         md400_edit_sync_encoder_counters(row0, row1, row2, row3,
                                          MD400_DISPLAY_ROLE_THEME_TARGET,
-                                         MD400_DISPLAY_ROLE_THEME_COLOR,
+                                         role,
                                          MD400_DISPLAY_ROLE_THEME_STYLE,
                                          MD400_DISPLAY_ROLE_THEME_BRIGHT);
         return;
@@ -11394,6 +11445,7 @@ void md400_display_boot_state_prepare(void)
      */
     md400_control_init();
     md400_theme_load();
+    md400_art_init();
 }
 
 #define MD400_DETACH_SYSEX_MAX     192
@@ -13614,7 +13666,7 @@ static void md400_persist_app_callback(void *priv)
             break;
 
         case MD400_PERSIST_MSG_THEME:
-            md400_theme_save_now();
+            md400_theme_save_now(msg.arg0);
             break;
 
         case MD400_PERSIST_MSG_PEDAL_MODE:
@@ -14235,6 +14287,74 @@ static void md400_nb_snapshot(u8 command, u8 seq, const u8 *payload, u8 length)
     md400_nb_send_reply(command, seq, status, status ? NULL : reply, status ? 0 : sizeof(reply));
 }
 
+/* Seven raw bytes per group, preceded by an MSB mask (bit n for byte n). */
+static u8 md400_nb_art(u8 cmd, const u8 *p, u8 length, u8 *reply, u8 *reply_len)
+{
+    u8 raw[42], n, i, at, mask;
+    u32 hash;
+
+    switch (cmd) {
+    case MD400_NB_CMD_ART_INFO:
+        if (length) return MD400_NB_STATUS_BAD_LENGTH;
+        reply[0] = MD400_ART_FORMAT;
+        md400_put_u14(reply + 1, MD400_ART_CAPACITY);
+        md400_put_u14(reply + 3, md400_art_size());
+        *reply_len = 5;
+        break;
+    case MD400_NB_CMD_ART_READ:
+        if (length != 3 || !p[2] || p[2] > 24) return MD400_NB_STATUS_BAD_LENGTH;
+        n = p[2];
+        if (!md400_art_read(md400_get_u14(p), raw, n)) return MD400_NB_STATUS_BAD_VALUE;
+        for (i = 0; i < n; i++) {
+            if (!(i % 7)) {
+                at = (*reply_len)++;
+                reply[at] = 0;
+            }
+            reply[at] |= (raw[i] >> 7) << (i % 7);
+            reply[(*reply_len)++] = raw[i] & 127;
+        }
+        break;
+    case MD400_NB_CMD_ART_BEGIN:
+        if (length != 2) return MD400_NB_STATUS_BAD_LENGTH;
+        if (!md400_art_begin(md400_get_u14(p))) return MD400_NB_STATUS_FLASH_ERROR;
+        break;
+    case MD400_NB_CMD_ART_WRITE:
+        if (length < 4 || length > 50) return MD400_NB_STATUS_BAD_LENGTH;
+        n = 0;
+        at = 2;
+        while (at < length) {
+            mask = p[at++];
+            if (at == length) return MD400_NB_STATUS_BAD_LENGTH;
+            for (i = 0; i < 7 && at < length; i++) {
+                raw[n++] = p[at++] | ((mask & 1) << 7);
+                mask >>= 1;
+            }
+            if (mask) return MD400_NB_STATUS_BAD_VALUE;
+        }
+        if (!md400_art_write(md400_get_u14(p), raw, n)) return MD400_NB_STATUS_FLASH_ERROR;
+        break;
+    case MD400_NB_CMD_ART_COMMIT:
+        if (length != 5 || p[4] > 15) return MD400_NB_STATUS_BAD_LENGTH;
+        hash = 0;
+        for (i = 0; i < 5; i++) hash |= (u32)p[i] << (i * 7);
+        if (!md400_art_commit(hash)) return MD400_NB_STATUS_FLASH_ERROR;
+        md400_display_art_changed();
+        break;
+    case MD400_NB_CMD_ART_PAGES:
+        {
+        u16 pages[2];
+
+        if (length) return MD400_NB_STATUS_BAD_LENGTH;
+        md400_display_page_stats(pages);
+        md400_put_u14(reply, pages[0] > 0x3fff ? 0x3fff : pages[0]);
+        md400_put_u14(reply + 2, pages[1] > 0x3fff ? 0x3fff : pages[1]);
+        *reply_len = 4;
+        }
+        break;
+    }
+    return MD400_NB_STATUS_OK;
+}
+
 static void md400_nb_sysex_handle(const u8 *sysex, u16 len)
 {
     const u8 *body;
@@ -14283,6 +14403,14 @@ static void md400_nb_sysex_handle(const u8 *sysex, u16 len)
     payload_len = body_len - 7;
 
     switch (cmd) {
+    case MD400_NB_CMD_ART_INFO:
+    case MD400_NB_CMD_ART_READ:
+    case MD400_NB_CMD_ART_BEGIN:
+    case MD400_NB_CMD_ART_WRITE:
+    case MD400_NB_CMD_ART_COMMIT:
+    case MD400_NB_CMD_ART_PAGES:
+        status = md400_nb_art(cmd, payload, payload_len, reply, &reply_len);
+        break;
     case MD400_NB_CMD_VIEW_SNAPSHOT:
     case MD400_NB_CMD_PRESET_LABELS:
         md400_nb_snapshot(cmd, seq, payload, payload_len);

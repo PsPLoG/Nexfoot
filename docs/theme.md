@@ -17,14 +17,20 @@ The theme is saved when you leave the THEME page or edit mode.
 
 | Encoder | Setting | Values |
 | --- | --- | --- |
-| 1 TARGET | What encoder 2 colours | CARD1-CARD4, TOP (top bar), BACK (background) |
-| 2 COLOR | Colour of the target | DEFAULT, RED, ORANGE, YELLOW, LIME, GREEN, TEAL, CYAN, SKY, BLUE, NAVY, PURPLE, MAGENTA, PINK, WHITE, GRAY, BLACK |
-| 3 STYLE | Card style | AUTO, CLASSIC, MINIMAL |
+| 1 TARGET | What encoder 2 controls | CARD1-CARD4, TOP (top bar), BACK (background colour), BG IMG (main image) |
+| 2 COLOR / SHOW | Colour of the target or main image visibility | DEFAULT, RED, ORANGE, YELLOW, LIME, GREEN, TEAL, CYAN, SKY, BLUE, NAVY, PURPLE, MAGENTA, PINK, WHITE, GRAY, BLACK / ON, OFF |
+| 3 STYLE | Card style | AUTO, CLASSIC, MINIMAL, CLEAR |
 | 4 LIGHT | Backlight | 10-100 % |
 
 The COLOR card shows the selected colour. DEFAULT keeps the built-in colour:
 the slot colour for cards, black for the top bar and background, and the effect
 colour for GT-1000 cards.
+
+To show or hide the uploaded main background, select **BG IMG** with encoder 1
+and turn encoder 2 to set **SHOW** to **ON** or **OFF**. OFF also hides the part
+of the main image that fills the header. Uploaded artwork stays in flash.
+Individual switch images and an uploaded banner can still be shown. The setting
+defaults to ON and is saved when you leave the THEME page.
 
 ## Styles
 
@@ -33,6 +39,9 @@ colour for GT-1000 cards.
 - **CLASSIC**: every card is a value card, including GT-1000 assignments.
 - **MINIMAL**: cards on the background colour with a coloured outline and
   text. GT-1000 cards keep their layout with the colour on the header band.
+- **CLEAR**: uses the MINIMAL layout. On cards with custom artwork, the centre
+  shows the image at full strength behind the GTX TYPE text or MIDI value.
+  The panels blend 25% panel colour over 75% artwork.
 
 Top-bar text switches between black and white for contrast with its colour.
 

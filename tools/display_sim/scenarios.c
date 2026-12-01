@@ -4,6 +4,9 @@
  * the refresh timer paints. Add a scenario here for every screen you change. */
 #include "sim_scenarios.h"
 #include "md400_display.h"
+#include "md400_art.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include "md400_ms32.h"
 
 /* Values from ble_trans.c (MD400_UI_MODE_*, MD400_MIDI_TYPE_*). */
@@ -215,6 +218,18 @@ static void s_theme_page_top(void)
     sim_run_ms(300);
 }
 
+static void s_theme_page_background(void)
+{
+    boot();
+    md400_display_ui_update_roles(UI_EDIT, MD400_THEME_TARGET_IMAGE, 0,
+                                  MD400_THEME_STYLE_AUTO, MD400_THEME_BRIGHT_MAX,
+                                  MD400_DISPLAY_ROLE_THEME_TARGET,
+                                  MD400_DISPLAY_ROLE_THEME_IMAGE,
+                                  MD400_DISPLAY_ROLE_THEME_STYLE,
+                                  MD400_DISPLAY_ROLE_THEME_BRIGHT);
+    sim_run_ms(300);
+}
+
 static void s_theme_colors(void)
 {
     theme(11, 7, 13, 3, 10, 0, MD400_THEME_STYLE_AUTO, 10); /* purple cyan pink yellow, navy bar */
@@ -260,6 +275,151 @@ static void s_save_check(void)
     sim_run_ms(100);
 }
 
+static uint16_t sim_art_asset(uint8_t *asset, uint8_t width, uint8_t height,
+                              uint8_t frames, const uint8_t *palette)
+{
+    uint16_t at = 36, saved, packed, n;
+    uint8_t frame, y;
+
+    asset[0] = width;
+    asset[2] = height;
+    asset[3] = frames;
+    memcpy(asset + 4, palette, 8);
+    for (frame = 0; frame < frames; frame++) {
+        asset[at++] = 12;
+        saved = at;
+        at += 2;
+        packed = (width * height + 1) / 2;
+        y = 0;
+        while (packed) {
+            n = packed > 31 ? 31 : packed;
+            asset[at++] = (uint8_t)(127 + n);
+            asset[at++] = (uint8_t)((y++ + frame) % 4 * 0x11);
+            packed -= n;
+        }
+        asset[saved] = (uint8_t)(at - saved - 2);
+        asset[saved + 1] = (uint8_t)((at - saved - 2) >> 8);
+    }
+    return at;
+}
+
+static uint16_t sim_store_art(uint8_t *data, uint8_t slots, const uint8_t *palette,
+                               uint8_t full_background)
+{
+    uint8_t slot, i;
+    uint16_t at = MD400_ART_DIRECTORY, size, offset;
+    uint32_t hash = 2166136261u;
+    static const uint8_t dimensions[3][3] = {{31,7,2}, {80,37,1}, {20,37,1}};
+
+    for (slot = full_background ? MD400_ART_BACKGROUND : 0; slot < slots; slot++) {
+        i = slot * 4;
+        size = sim_art_asset(data + at, dimensions[slot][0],
+                             full_background && slot == MD400_ART_BACKGROUND ? 44 : dimensions[slot][1],
+                             dimensions[slot][2], palette);
+        data[i] = (uint8_t)at;
+        data[i+1] = (uint8_t)(at >> 8);
+        data[i+2] = (uint8_t)size;
+        data[i+3] = (uint8_t)(size >> 8);
+        at += size;
+    }
+    for (offset = 0; offset < at; offset++) hash = (hash ^ data[offset]) * 16777619u;
+    if (!md400_art_begin(at) || !md400_art_write(0, data, at) || !md400_art_commit(hash)) abort();
+    return at;
+}
+
+static void s_art_midi(void)
+{
+    static const uint8_t palette[] = {0x24, 0xe7, 0x00, 0xae, 0xba, 0x43, 0xec, 0xaf};
+    uint8_t data[500] = {0};
+    uint16_t at = sim_store_art(data, 3, palette, 0), offset;
+    uint32_t hash = 2166136261u;
+    for (offset = 0; offset < at; offset++) hash = (hash ^ data[offset]) * 16777619u;
+    if (!md400_art_begin(at) || !md400_art_write(0, data, at) ||
+        md400_art_commit(hash ^ 1) || md400_art_size() != at) abort();
+    s_perform_gt1000();
+    md400_display_art_changed();
+    sim_run_ms(400);
+}
+
+static void sim_art_mask(uint8_t hi, uint8_t lo)
+{
+    const uint8_t palette[] = {hi, lo, hi, lo, hi, lo, hi, lo};
+    uint8_t data[500] = {0};
+    sim_store_art(data, 2, palette, 1);
+}
+
+static void s_art_theme_roundtrip(void)
+{
+    u32 midi_screen, theme_screen, transition;
+
+    sim_art_mask(0x07, 0xe0);
+    s_perform_gt1000();
+    midi_screen = sim_frame_checksum();
+
+    md400_display_ui_update_roles(UI_EDIT, MD400_THEME_TARGET_IMAGE, 1,
+                                  MD400_THEME_STYLE_AUTO, MD400_THEME_BRIGHT_MAX,
+                                  MD400_DISPLAY_ROLE_THEME_TARGET,
+                                  MD400_DISPLAY_ROLE_THEME_IMAGE,
+                                  MD400_DISPLAY_ROLE_THEME_STYLE,
+                                  MD400_DISPLAY_ROLE_THEME_BRIGHT);
+    sim_run_ms(300);
+    theme_screen = sim_frame_checksum();
+    if (theme_screen == midi_screen) abort();
+
+    perform_roles();
+    sim_run_ms(30);
+    transition = sim_frame_checksum();
+    if (transition == theme_screen || transition == midi_screen) abort();
+    sim_run_ms(300);
+    if (sim_frame_checksum() != midi_screen) abort();
+}
+
+static int sim_import_art(const char *path)
+{
+    uint8_t data[MD400_ART_CAPACITY + 1];
+    FILE *input = fopen(path, "rb");
+    size_t i, length;
+    uint32_t hash = 2166136261u;
+    int readable;
+
+    if (!input) return 0;
+    length = fread(data, 1, sizeof(data), input);
+    readable = !ferror(input);
+    fclose(input);
+    if (!readable || length > MD400_ART_CAPACITY) return 0;
+    for (i = 0; i < length; i++) hash = (hash ^ data[i]) * 16777619u;
+    return md400_art_begin((uint16_t)length) &&
+           md400_art_write(0, data, (uint16_t)length) && md400_art_commit(hash);
+}
+
+int sim_studio_frame(const char *mode, const char *style, const char *art, u8 background)
+{
+    void (*perform)(void);
+    uint8_t theme_style;
+
+    if (!strcmp(mode, "midi")) perform = s_perform;
+    else if (!strcmp(mode, "gtx")) perform = s_perform_gt1000;
+    else return 0;
+
+    if (!strcmp(style, "auto")) theme_style = MD400_THEME_STYLE_AUTO;
+    else if (!strcmp(style, "minimal")) theme_style = MD400_THEME_STYLE_MINIMAL;
+    else if (!strcmp(style, "classic")) theme_style = MD400_THEME_STYLE_CLASSIC;
+    else if (!strcmp(style, "clear")) theme_style = MD400_THEME_STYLE_CLEAR;
+    else return 0;
+
+    if (!strcmp(art, "black")) sim_art_mask(0x00, 0x00);
+    else if (!strcmp(art, "white")) sim_art_mask(0xff, 0xff);
+    else if (strcmp(art, "base") && !sim_import_art(art)) return 0;
+
+    theme(0, 0, 0, 0, 0, 0, theme_style, MD400_THEME_BRIGHT_MAX);
+    perform();
+    if (!background) {
+        md400_display_background_set(0);
+        sim_run_ms(300);
+    }
+    return 1;
+}
+
 const sim_scenario_t sim_scenarios[] = {
     {"boot_animation", "Boot animation, 400 ms in", s_boot_animation},
     {"perform", "Perform mode, CC/PB assignments, BLE connected", s_perform},
@@ -274,11 +434,14 @@ const sim_scenario_t sim_scenarios[] = {
     {"charging", "Perform mode while charging", s_charging},
     {"theme_page", "THEME page: card 1 colour RED", s_theme_page},
     {"theme_page_top", "THEME page: top bar NAVY, MINIMAL, 60%", s_theme_page_top},
+    {"theme_page_background", "THEME page: main background image OFF", s_theme_page_background},
     {"theme_colors", "Theme: custom card colours and navy top bar", s_theme_colors},
     {"theme_minimal", "Theme: MINIMAL style", s_theme_minimal},
     {"theme_minimal_gt", "Theme: MINIMAL with GT-1000 cards", s_theme_minimal_gt},
     {"theme_classic_gt", "Theme: CLASSIC (GT-1000 cards as value cards)", s_theme_classic_gt},
     {"theme_dim", "Theme: brightness 50%", s_theme_dim},
     {"save_check", "Perform mode with the save check shown", s_save_check},
+    {"art_midi", "Uploaded background, card override and animated banner", s_art_midi},
+    {"art_theme_roundtrip", "Full-screen artwork after entering and leaving THEME", s_art_theme_roundtrip},
     {0, 0, 0},
 };

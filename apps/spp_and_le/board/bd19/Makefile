@@ -401,6 +401,7 @@ c_SRC_FILES := \
 	../../../../apps/spp_and_le/examples/trans_data/md400_flash_store.c \
 	../../../../apps/spp_and_le/examples/trans_data/md400_preset_storage.c \
 	../../../../apps/spp_and_le/examples/trans_data/md400_display.c \
+	../../../../apps/spp_and_le/examples/trans_data/md400_art.c \
 	../../../../apps/spp_and_le/examples/trans_data/md400_ms32.c \
 	../../../../apps/spp_and_le/examples/trans_data/gt1000_proto.c \
 	../../../../apps/spp_and_le/examples/trans_data/ble_trans_ios_services.c \

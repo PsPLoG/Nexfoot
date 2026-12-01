@@ -18,7 +18,9 @@ typedef struct {
 extern const sim_scenario_t sim_scenarios[];
 extern sim_board_t sim_board;
 
+int sim_studio_frame(const char *mode, const char *style, const char *art, u8 background);
 void sim_run_ms(u32 ms);
+u32 sim_frame_checksum(void);
 void sim_encoder_event(u8 encoder, u8 event, int value);
 
 #endif

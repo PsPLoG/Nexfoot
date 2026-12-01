@@ -14,6 +14,7 @@
 #include "nexfoot_ui.h"
 #include "md400_ms32.h"
 #include "gt1000_proto.h"
+#include "md400_art.h"
 /* Release builds compile printf/log calls out (see include_lib/system/debug.h). */
 #include "system/debug.h"
 
@@ -186,6 +187,7 @@ static u16 md400_lcd_hw_spi_errors;
  * one spi_send_byte() per byte. The buffer is preloaded with the repeated
  * RGB565 pattern and sent in chunks; 4-aligned for the SPI DMA engine. */
 #define MD400_LCD_DMA_CHUNK_PIXELS  256
+/* Artwork can stream one full-width scanline through the same DMA buffer. */
 static u8 md400_lcd_dma_buf[MD400_LCD_DMA_CHUNK_PIXELS * 2] __attribute__((aligned(4)));
 static u16 md400_lcd_dma_color;
 static u8 md400_lcd_dma_color_loaded;
@@ -280,6 +282,7 @@ static const struct {
 static md400_theme_t md400_theme = {
     {0, 0, 0, 0, 0, 0}, MD400_THEME_STYLE_AUTO, MD400_THEME_BRIGHT_MAX
 };
+static u8 md400_background_enabled = 1;
 static u8 md400_lcd_light_on;
 static u8 md400_lcd_pwm_active;
 
@@ -307,7 +310,8 @@ static u16 md400_display_ink_for(u16 bg)
 
 static u8 md400_theme_minimal(void)
 {
-    return md400_theme.style == MD400_THEME_STYLE_MINIMAL;
+    return md400_theme.style == MD400_THEME_STYLE_MINIMAL ||
+           md400_theme.style == MD400_THEME_STYLE_CLEAR;
 }
 static u8 md400_save_check_visible;
 static u8 md400_top_bar_save_check_visible;
@@ -1117,6 +1121,121 @@ static void md400_lcd_blit(u16 x, u16 y, u16 w, u16 h, const u8 *buf)
     md400_lcd_end_pixels();
 }
 
+/* Artwork borrows the DAW command ring as its decode workspace: the DAW view
+ * and artwork are never on screen together, the ring only fills while the
+ * DAW view is active, and both are switched on app_core only. Keeping the
+ * workspace out of .bss leaves the BD19 page pool room for BLE. */
+#define MD400_DAW_RING_SIZE      1536
+static u8 md400_daw_ring[MD400_DAW_RING_SIZE] __attribute__((aligned(4)));
+#define MD400_ART_WORKSPACE      md400_daw_ring, sizeof(md400_daw_ring)
+
+#define MD400_ART_BANNER_X 104
+#define MD400_ART_BANNER_W 124
+static u8 md400_banner_frame;
+static u32 md400_banner_start;
+static u8 md400_art_redraw_ticks;
+#define MD400_ART_BUSY_MS 15
+
+typedef struct {
+    u16 x, y, width;
+} md400_art_rect_t;
+
+static void md400_display_art_row(void *context, const uint8_t *data, uint16_t row,
+                                   uint16_t column, uint16_t pixels)
+{
+    const md400_art_rect_t *rect = context;
+
+    md400_lcd_blit(rect->x + column, rect->y + row, pixels, 1, data);
+}
+
+static u8 md400_daw_view_active; /* defined with the DAW view below */
+
+static u8 md400_display_art_visible(void)
+{
+    /* Artwork must stay off while the DAW view owns md400_daw_ring. */
+    return !md400_ui_mode && !md400_foot_mode_pedal && !md400_daw_view_active &&
+           !md400_boot_anim_active && !md400_shutdown_anim_active;
+}
+
+static u8 md400_display_banner_visible(void)
+{
+    return md400_display_art_visible() &&
+           !(md400_background_enabled && md400_art_full_background()) &&
+           md400_art_present(MD400_ART_BANNER);
+}
+
+static u8 md400_display_card_art(u8 index)
+{
+    u8 slot = MD400_ART_CARD_FIRST + index;
+
+    if (!md400_display_art_visible()) return 0;
+    if (md400_art_present(slot)) return slot;
+    return md400_background_enabled && md400_art_present(MD400_ART_BACKGROUND) ?
+           MD400_ART_BACKGROUND : 0;
+}
+
+static u8 md400_display_clear_art(u8 index)
+{
+    return md400_theme.style == MD400_THEME_STYLE_CLEAR ? md400_display_card_art(index) : 0;
+}
+
+static void md400_display_draw_card_art_rect(u8 index, u8 slot, u16 left, u16 top,
+                                              u16 width, u16 height, int tint)
+{
+    u16 card_x = index * MD400_LCD_CARD_W;
+    md400_art_rect_t rect = {card_x + left, MD400_LCD_CARD_Y + top, width};
+    u16 source_x = left + (slot == MD400_ART_BACKGROUND ? card_x : 0);
+
+    if (slot == MD400_ART_BACKGROUND && md400_art_full_background()) top += MD400_LCD_TOP_BAR_H;
+    md400_art_draw(slot, 0, source_x, top, width, height, tint,
+                   MD400_ART_WORKSPACE, md400_display_art_row, &rect);
+    md400_lcd_dma_color_loaded = 0;
+}
+
+static void md400_display_draw_card_art(u8 index, u8 slot, u16 top)
+{
+    md400_display_draw_card_art_rect(index, slot, 0, top,
+                                     MD400_LCD_CARD_W, MD400_LCD_CARD_H - top,
+                                     MD400_ART_NO_TINT);
+}
+
+static void md400_display_draw_card_panel(u8 index, u8 slot, u16 left, u16 top,
+                                          u16 width, u16 height, u16 color)
+{
+    if (slot) {
+        md400_display_draw_card_art_rect(index, slot, left, top, width, height, color);
+    } else {
+        md400_lcd_fill_rect(index * MD400_LCD_CARD_W + left, MD400_LCD_CARD_Y + top,
+                            width, height, color);
+    }
+}
+
+static void md400_display_restore_top_rect(u16 x, u16 y, u16 width, u16 height,
+                                            u16 color, u8 header_art)
+{
+    md400_art_rect_t rect = {x, y, width};
+
+    if (!width || !height) return;
+    if (header_art && md400_art_draw(MD400_ART_BACKGROUND, 0, x, y, width, height,
+                                    MD400_ART_NO_TINT, MD400_ART_WORKSPACE,
+                                    md400_display_art_row, &rect)) {
+        md400_lcd_dma_color_loaded = 0;
+        return;
+    }
+    if (header_art) md400_lcd_dma_color_loaded = 0;
+    md400_lcd_fill_rect(x, y, width, height, color);
+}
+
+static void md400_display_draw_banner(u8 frame)
+{
+    md400_art_rect_t rect = {MD400_ART_BANNER_X, 0, MD400_ART_BANNER_W};
+
+    md400_art_draw(MD400_ART_BANNER, frame, 0, 0, rect.width, MD400_LCD_TOP_BAR_H,
+                   MD400_ART_NO_TINT, MD400_ART_WORKSPACE,
+                   md400_display_art_row, &rect);
+    md400_lcd_dma_color_loaded = 0;
+}
+
 /* Render one 5x7 glyph scaled by `scale` (fg where lit, bg elsewhere) and push it
  * as SPI DMA blits, reusing the shared fill buffer in horizontal row-bands. This
  * replaces ~(5*7) tiny per-pixel fills with a few full-width DMA transfers. Falls
@@ -1554,6 +1673,24 @@ static u16 md400_display_value_color(char ch, u16 color)
     return (ch == '-') ? MD400_LCD_RED : color;
 }
 
+static void md400_display_draw_segment_value(u16 x, u16 y, const char *text,
+                                             u8 len, u16 color, u8 shadow)
+{
+    u8 i;
+
+    for (i = 0; i < len; i++) {
+        if (shadow) {
+            md400_lcd_draw_segment_digit(x + 1, y + 1, MD400_LCD_VALUE_DIGIT_W,
+                                        MD400_LCD_VALUE_DIGIT_H, MD400_LCD_VALUE_DIGIT_T,
+                                        text[i], MD400_LCD_BLACK);
+        }
+        md400_lcd_draw_segment_digit(x, y, MD400_LCD_VALUE_DIGIT_W,
+                                    MD400_LCD_VALUE_DIGIT_H, MD400_LCD_VALUE_DIGIT_T,
+                                    text[i], md400_display_value_color(text[i], color));
+        x += MD400_LCD_VALUE_DIGIT_W + MD400_LCD_VALUE_DIGIT_GAP;
+    }
+}
+
 static u8 md400_display_value_has_changed(u8 index, const char *text, u8 len)
 {
     u8 i;
@@ -1618,7 +1755,7 @@ static u8 md400_display_value_style(u8 index)
          (md400_ui_row_role[index] == MD400_DISPLAY_ROLE_PEDAL_MODE) ||
          (md400_ui_row_role[index] == MD400_DISPLAY_ROLE_PEDAL_CAL) ||
          ((md400_ui_row_role[index] >= MD400_DISPLAY_ROLE_THEME_TARGET) &&
-          (md400_ui_row_role[index] <= MD400_DISPLAY_ROLE_THEME_BRIGHT)))) {
+          (md400_ui_row_role[index] <= MD400_DISPLAY_ROLE_THEME_IMAGE)))) {
         return MD400_LCD_VALUE_STYLE_FONT;
     }
     return MD400_LCD_VALUE_STYLE_SEGMENT;
@@ -1817,15 +1954,7 @@ static void md400_display_draw_value_box(u8 index, u16 x, u16 y, u16 box_w,
 
     if (layout_changed) {
         md400_lcd_fill_rect(x, y - 6, box_w, MD400_LCD_VALUE_H, bg);
-        for (i = 0; i < len; i++) {
-            new_color = md400_display_value_color(text[i], color);
-            md400_lcd_draw_segment_digit(start_x + (i * (MD400_LCD_VALUE_DIGIT_W +
-                                                         MD400_LCD_VALUE_DIGIT_GAP)),
-                                         y, MD400_LCD_VALUE_DIGIT_W,
-                                         MD400_LCD_VALUE_DIGIT_H,
-                                         MD400_LCD_VALUE_DIGIT_T,
-                                          text[i], new_color);
-        }
+        md400_display_draw_segment_value(start_x, y, text, len, color, 0);
         md400_display_value_cache_store(index, text, len, start_x,
                                         style, scale);
         return;
@@ -2076,19 +2205,22 @@ static u8 md400_display_format_role_value(u8 index, int value, char *out)
     if ((index < 4) && (md400_ui_mode == 1)) {
         role = md400_ui_row_role[index];
         if (role == MD400_DISPLAY_ROLE_THEME_TARGET) {
-            static const char *const targets[MD400_THEME_TARGET_COUNT] = {
-                "CARD1", "CARD2", "CARD3", "CARD4", "TOP", "BACK",
+            static const char *const targets[MD400_THEME_MENU_TARGET_COUNT] = {
+                "CARD1", "CARD2", "CARD3", "CARD4", "TOP", "BACK", "BG IMG",
             };
             return md400_display_copy_text(out, targets[(value & 0x7f) %
-                                                        MD400_THEME_TARGET_COUNT]);
+                                                        MD400_THEME_MENU_TARGET_COUNT]);
         }
         if (role == MD400_DISPLAY_ROLE_THEME_COLOR) {
             return md400_display_copy_text(out, md400_theme_palette[(value & 0x7f) %
                                                 MD400_THEME_PALETTE_COUNT].name);
         }
+        if (role == MD400_DISPLAY_ROLE_THEME_IMAGE) {
+            return md400_display_copy_text(out, value ? "ON" : "OFF");
+        }
         if (role == MD400_DISPLAY_ROLE_THEME_STYLE) {
             static const char *const styles[MD400_THEME_STYLE_COUNT] = {
-                "AUTO", "CLASSIC", "MINIMAL",
+                "AUTO", "CLASSIC", "MINIMAL", "CLEAR",
             };
             return md400_display_copy_text(out, styles[(value & 0x7f) %
                                                        MD400_THEME_STYLE_COUNT]);
@@ -2210,6 +2342,8 @@ static const char *md400_display_role_label(u8 role, u8 index)
         return "TARGET";
     case MD400_DISPLAY_ROLE_THEME_COLOR:
         return "COLOR";
+    case MD400_DISPLAY_ROLE_THEME_IMAGE:
+        return "SHOW";
     case MD400_DISPLAY_ROLE_THEME_STYLE:
         return "STYLE";
     case MD400_DISPLAY_ROLE_THEME_BRIGHT:
@@ -2370,6 +2504,17 @@ static void md400_display_mark_full_screen_nolock(void)
     md400_card_value_dirty = 0;
     md400_card_press_dirty = 0;
     md400_top_bar_dirty = 1;
+}
+
+void md400_display_art_changed(void)
+{
+    local_irq_disable();
+    md400_banner_start = sys_timer_get_ms();
+    md400_banner_frame = 0;
+    /* Let the USB reply and other queued work finish before rendering artwork. */
+    md400_art_redraw_ticks = 4;
+    md400_display_mark_full_screen_nolock();
+    local_irq_enable();
 }
 
 void md400_display_perform_assignments_update(const int *rotate_msg,
@@ -2794,6 +2939,8 @@ static void md400_display_draw_top_bar(u8 full)
     char label[MD400_LCD_TOP_LABEL_MAX + 1];
     u16 bar_bg = md400_theme_color(MD400_THEME_TARGET_TOP_BAR, 0x0000);
     u16 bar_ink = md400_display_ink_for(bar_bg);
+    u8 header_art = md400_background_enabled && md400_display_art_visible() &&
+                    md400_art_full_background();
 
     local_irq_disable();
     md400_display_save_check_expire_nolock();
@@ -2822,8 +2969,8 @@ static void md400_display_draw_top_bar(u8 full)
                  ((bt_state == 1) && (bt_blink != md400_top_bar_bt_blink));
 
     if (full) {
-        md400_lcd_fill_rect(0, 0, MD400_LCD_WIDTH, MD400_LCD_TOP_BAR_H,
-                            bar_bg);
+        md400_display_restore_top_rect(0, 0, MD400_LCD_WIDTH, MD400_LCD_TOP_BAR_H,
+                                       bar_bg, header_art);
     }
     if (label_changed) {
         u8 first = 0;
@@ -2840,12 +2987,12 @@ static void md400_display_draw_top_bar(u8 full)
             if (i > last) last = i;
             /* Erase only the changed suffix, including any old trailing digit
              * when a group number shrinks from two digits to one. */
-            md400_lcd_fill_rect(MD400_LCD_TOP_LABEL_X + first * 12,
-                                MD400_LCD_TOP_LABEL_Y, (last - first) * 12,
-                                14, bar_bg);
+            md400_display_restore_top_rect(MD400_LCD_TOP_LABEL_X + first * 12,
+                                           MD400_LCD_TOP_LABEL_Y, (last - first) * 12,
+                                           14, bar_bg, header_art);
         } else if (!full) {
-            md400_lcd_fill_rect(0, 0, MD400_LCD_TOP_LABEL_W,
-                                MD400_LCD_TOP_BAR_H, bar_bg);
+            md400_display_restore_top_rect(0, 0, MD400_LCD_TOP_LABEL_W,
+                                           MD400_LCD_TOP_BAR_H, bar_bg, header_art);
         }
         md400_lcd_draw_font_text(MD400_LCD_TOP_LABEL_X + first * 12,
                                  MD400_LCD_TOP_LABEL_Y, label + first,
@@ -2857,9 +3004,11 @@ static void md400_display_draw_top_bar(u8 full)
     }
 
     if (save_changed) {
-        md400_lcd_fill_rect(MD400_LCD_SAVE_CHECK_X, 0,
-                            MD400_LCD_SAVE_CHECK_W,
-                            MD400_LCD_TOP_BAR_H, bar_bg);
+        if (!full) {
+            md400_display_restore_top_rect(MD400_LCD_SAVE_CHECK_X, 0,
+                                           MD400_LCD_SAVE_CHECK_W,
+                                           MD400_LCD_TOP_BAR_H, bar_bg, header_art);
+        }
         if (save_visible) {
             x = MD400_LCD_SAVE_CHECK_X + 2;
             md400_lcd_fill_rect(x, 16, 3, 3, MD400_LCD_GREEN);
@@ -2874,9 +3023,9 @@ static void md400_display_draw_top_bar(u8 full)
 
     if (battery_changed) {
         if (!full) {
-            md400_lcd_fill_rect(MD400_LCD_BATTERY_AREA_X, 0,
-                                MD400_LCD_BATTERY_AREA_W,
-                                MD400_LCD_TOP_BAR_H, bar_bg);
+            md400_display_restore_top_rect(MD400_LCD_BATTERY_AREA_X, 0,
+                                           MD400_LCD_BATTERY_AREA_W,
+                                           MD400_LCD_TOP_BAR_H, bar_bg, header_art);
         }
         if (visible) {
             /* Battery outline with a terminal tip and three level segments:
@@ -2887,8 +3036,10 @@ static void md400_display_draw_top_bar(u8 full)
             md400_lcd_draw_rect(x, 8, 26, 13, color);
             md400_lcd_fill_rect(x + 26, 11, 3, 7, color);
             for (i = 0; i < 3; i++) {
-                md400_lcd_fill_rect(x + 3 + ((u16)i * 7), 11, 6, 7,
-                                    (i < dots) ? color : bar_bg);
+                if (i < dots || !header_art) {
+                    md400_lcd_fill_rect(x + 3 + ((u16)i * 7), 11, 6, 7,
+                                        (i < dots) ? color : bar_bg);
+                }
             }
         }
         md400_top_bar_battery_charging = charging;
@@ -2900,8 +3051,8 @@ static void md400_display_draw_top_bar(u8 full)
 
     if (bt_changed) {
         if (!full) {
-            md400_lcd_fill_rect(MD400_LCD_BT_AREA_X, 0, MD400_LCD_BT_AREA_W,
-                                MD400_LCD_TOP_BAR_H, bar_bg);
+            md400_display_restore_top_rect(MD400_LCD_BT_AREA_X, 0, MD400_LCD_BT_AREA_W,
+                                           MD400_LCD_TOP_BAR_H, bar_bg, header_art);
         }
         /* off = gray solid, advertising = white 1Hz blink, connected = white solid */
         if ((bt_state == 2) || (bt_state == 0) || bt_blink) {
@@ -2913,6 +3064,11 @@ static void md400_display_draw_top_bar(u8 full)
         md400_top_bar_bt_state = bt_state;
         md400_top_bar_bt_blink = bt_blink;
         md400_top_bar_bt_valid = 1;
+    }
+    if ((full || label_changed) && md400_display_banner_visible()) {
+        md400_banner_frame = md400_art_frame(MD400_ART_BANNER,
+                                            sys_timer_get_ms() - md400_banner_start);
+        md400_display_draw_banner(md400_banner_frame);
     }
 }
 
@@ -3409,20 +3565,27 @@ static u8 md400_display_gt_large_gap(u8 len, u16 box)
     return 0xff;
 }
 
-static void md400_display_gt_type_line(u16 x, u16 y, const char *text, u16 ink)
+static void md400_display_gt_type_line(u16 x, u16 y, const char *text, u16 ink,
+                                       u8 shadow)
 {
     u8 gap = md400_display_gt_large_gap((u8)strlen(text), MD400_LCD_CARD_W - 4);
+    u8 scale = 2;
 
-    if (gap != 0xff) {
-        md400_lcd_draw_font_text_centered(x, MD400_LCD_CARD_W, y, text, 2, gap, ink, 15);
-    } else {
-        md400_lcd_draw_font_text_centered(x, MD400_LCD_CARD_W, y + 4, text, 1, 1, ink, 15);
+    if (gap == 0xff) {
+        scale = 1;
+        gap = 1;
+        y += 4;
     }
+    if (shadow) {
+        md400_lcd_draw_font_text_centered(x + 1, MD400_LCD_CARD_W, y + 1,
+                                          text, scale, gap, MD400_LCD_BLACK, 15);
+    }
+    md400_lcd_draw_font_text_centered(x, MD400_LCD_CARD_W, y, text, scale, gap, ink, 15);
 }
 
 /* The block's TYPE name in the middle of the card: one large line when it
  * fits, otherwise two lines split at the space nearest the middle. */
-static void md400_display_gt_draw_type(u8 index, u16 x, u16 y, u16 ink)
+static void md400_display_gt_draw_type(u8 index, u16 x, u16 y, u16 ink, u8 shadow)
 {
     const char *name = gt1000_type_name(md400_display_gt_card_param(index),
                                         md400_card_type_raw[index]);
@@ -3449,15 +3612,15 @@ static void md400_display_gt_draw_type(u8 index, u16 x, u16 y, u16 ink)
     if (!split || (md400_display_gt_large_gap(len, MD400_LCD_CARD_W - 4) != 0xff)) {
         memcpy(line[0], name, len);
         line[0][len] = 0;
-        md400_display_gt_type_line(x, mid - 7, line[0], ink);
+        md400_display_gt_type_line(x, mid - 7, line[0], ink, shadow);
         return;
     }
     memcpy(line[0], name, split);
     line[0][split] = 0;
     memcpy(line[1], name + split + 1, len - split - 1);
     line[1][len - split - 1] = 0;
-    md400_display_gt_type_line(x, mid - 16, line[0], ink);
-    md400_display_gt_type_line(x, mid + 2, line[1], ink);
+    md400_display_gt_type_line(x, mid - 16, line[0], ink, shadow);
+    md400_display_gt_type_line(x, mid + 2, line[1], ink, shadow);
 }
 
 void md400_display_card_type_update(const u8 *raw_types)
@@ -3499,6 +3662,8 @@ static void md400_display_gt_card_static(u8 index)
     u16 ink;
     u16 header_ink;
     u8 on = !!(md400_card_on_mask & BIT(index));
+    u8 slot = md400_display_card_art(index);
+    u8 clear_slot = md400_theme.style == MD400_THEME_STYLE_CLEAR ? slot : 0;
     u8 gap;
 
     md400_display_gt_block(index, block);
@@ -3509,7 +3674,8 @@ static void md400_display_gt_card_static(u8 index)
     if (md400_theme_minimal()) {
         u16 band = on ? color : md400_display_rgb565_scale(color, 3, 10);
 
-        md400_lcd_fill_rect(x, y, MD400_LCD_CARD_W, MD400_GT_CARD_HEADER_H, band);
+        md400_display_draw_card_panel(index, clear_slot, 0, 0, MD400_LCD_CARD_W,
+                                      MD400_GT_CARD_HEADER_H, band);
         header_ink = md400_display_ink_for(band);
     } else {
         md400_lcd_fill_rect(x, y, MD400_LCD_CARD_W, MD400_GT_CARD_HEADER_H,
@@ -3521,15 +3687,23 @@ static void md400_display_gt_card_static(u8 index)
                                       2, (gap == 0xff) ? 0 : gap, header_ink, 7);
 
     /* TYPE. */
-    md400_lcd_fill_rect(x, y + MD400_GT_CARD_TYPE_Y, MD400_LCD_CARD_W,
-                        MD400_LCD_CARD_H - MD400_GT_CARD_TYPE_Y, bg);
-    md400_display_gt_draw_type(index, x, y, ink);
+    if (slot) {
+        md400_display_draw_card_art(index, slot, MD400_GT_CARD_TYPE_Y);
+        if (!clear_slot) {
+            u16 mid = y + MD400_GT_CARD_TYPE_Y + MD400_GT_CARD_TYPE_H / 2;
+            md400_lcd_fill_rect(x + 3, mid - 18, MD400_LCD_CARD_W - 6, 36, bg);
+        }
+    } else {
+        md400_lcd_fill_rect(x, y + MD400_GT_CARD_TYPE_Y, MD400_LCD_CARD_W,
+                            MD400_LCD_CARD_H - MD400_GT_CARD_TYPE_Y, bg);
+    }
+    md400_display_gt_draw_type(index, x, y, ink, !!clear_slot);
 
     /* Footer panel with the option caption; the value is drawn by _dynamic. */
-    md400_lcd_fill_rect(x + MD400_GT_CARD_PANEL_X, y + MD400_GT_CARD_PANEL_Y,
-                        MD400_LCD_CARD_W - (MD400_GT_CARD_PANEL_X * 2),
-                        MD400_GT_CARD_PANEL_H,
-                        on ? 0x18e3 : 0x0861);
+    md400_display_draw_card_panel(index, clear_slot, MD400_GT_CARD_PANEL_X,
+                                  MD400_GT_CARD_PANEL_Y,
+                                  MD400_LCD_CARD_W - (MD400_GT_CARD_PANEL_X * 2),
+                                  MD400_GT_CARD_PANEL_H, on ? 0x18e3 : 0x0861);
     md400_lcd_draw_font_text_centered(x, MD400_LCD_CARD_W,
                                       y + MD400_GT_CARD_CAPTION_Y, option,
                                       1, 1, on ? 0xad55 : 0x52aa, 9);
@@ -3538,7 +3712,7 @@ static void md400_display_gt_card_static(u8 index)
 /* Knob value inside the footer panel: the parameter's real value as the
  * GT-1000 shows it (e.g. 85, +12, 2.6s) and a bar over its range. A non
  * GT-1000 knob shows its 0..127 controller value. */
-static void md400_display_gt_card_dynamic(u8 index)
+static void md400_display_gt_card_dynamic(u8 index, u8 full)
 {
     char text[8];
     u16 x = md400_display_card_x(index);
@@ -3549,6 +3723,7 @@ static void md400_display_gt_card_dynamic(u8 index)
     u16 fill;
     int rotate = md400_perform_rotate_msg[index];
     u8 on = !!(md400_card_on_mask & BIT(index));
+    u8 clear_slot = md400_display_clear_art(index);
     u8 value7 = (u8)(md400_encoder_value[index] & 0x7f);
     u8 param;
     u8 raw;
@@ -3575,8 +3750,17 @@ static void md400_display_gt_card_dynamic(u8 index)
     }
     gap = md400_display_gt_large_gap((u8)strlen(text),
                                      MD400_LCD_CARD_W - (MD400_GT_CARD_PANEL_X * 2) - 4);
-    md400_lcd_fill_rect(x + MD400_GT_CARD_PANEL_X + 2, y + MD400_GT_CARD_VALUE_Y,
-                        MD400_LCD_CARD_W - (MD400_GT_CARD_PANEL_X * 2) - 4, 14, panel);
+    if (clear_slot) {
+        if (!full) {
+            md400_display_draw_card_panel(index, clear_slot, MD400_GT_CARD_PANEL_X,
+                                          MD400_GT_CARD_VALUE_Y,
+                                          MD400_LCD_CARD_W - (MD400_GT_CARD_PANEL_X * 2),
+                                          14, panel);
+        }
+    } else {
+        md400_lcd_fill_rect(x + MD400_GT_CARD_PANEL_X + 2, y + MD400_GT_CARD_VALUE_Y,
+                            MD400_LCD_CARD_W - (MD400_GT_CARD_PANEL_X * 2) - 4, 14, panel);
+    }
     md400_lcd_draw_font_text_centered(x, MD400_LCD_CARD_W,
                                       y + MD400_GT_CARD_VALUE_Y, text, 2,
                                       (gap == 0xff) ? 0 : gap,
@@ -3648,12 +3832,39 @@ static void md400_display_draw_card_value(u8 index, u8 full)
     u16 box_w;
     u16 bg;
     int value;
+    u8 slot;
 
     if (index >= 4) {
         return;
     }
     if (md400_display_card_is_gt(index)) {
-        md400_display_gt_card_dynamic(index);
+        md400_display_gt_card_dynamic(index, full);
+        return;
+    }
+
+    y = MD400_LCD_CARD_Y + MD400_LCD_VALUE_Y_PAD;
+    value = md400_display_row_value(index);
+    slot = md400_display_clear_art(index);
+    if (slot) {
+        char text[MD400_LCD_VALUE_MAX_CHARS + 1];
+        u8 len = md400_display_format_role_value(index, value, text);
+        u16 first_x;
+
+        if (!full && !md400_display_value_has_changed(index, text, len)) {
+            return;
+        }
+        if (!full) {
+            /* Restore the art behind the old digits, including their shadow. */
+            md400_display_draw_card_art_rect(index, slot, MD400_LCD_VALUE_X_PAD,
+                                             MD400_LCD_VALUE_Y_PAD + 6, MD400_LCD_VALUE_W,
+                                             MD400_LCD_VALUE_DIGIT_H + 1, MD400_ART_NO_TINT);
+        }
+        first_x = md400_display_value_start_x(md400_display_card_x(index) + MD400_LCD_VALUE_X_PAD,
+                                               MD400_LCD_VALUE_W, len);
+        md400_display_draw_segment_value(first_x, y + 6, text, len,
+                                          md400_display_row_ink(index), 1);
+        md400_display_value_cache_store(index, text, len, first_x,
+                                        MD400_LCD_VALUE_STYLE_SEGMENT, 0);
         return;
     }
 
@@ -3663,9 +3874,7 @@ static void md400_display_draw_card_value(u8 index, u8 full)
         x = md400_display_card_x(index) + 2;
         box_w = MD400_LCD_CARD_W - 4;
     }
-    y = MD400_LCD_CARD_Y + MD400_LCD_VALUE_Y_PAD;
     bg = md400_display_row_bg(index);
-    value = md400_display_row_value(index);
 
     md400_display_draw_value_box(index, x, y + 6, box_w, value,
                                  md400_display_row_ink(index), bg, full);
@@ -3694,8 +3903,8 @@ static void md400_display_draw_card_press(u8 index)
 
     md400_lcd_draw_rect(x + 1, y + 1, MD400_LCD_CARD_W - 2,
                         MD400_LCD_CARD_H - 2, color);
-    md400_lcd_fill_rect(x + 10, y + MD400_LCD_PRESS_Y,
-                        MD400_LCD_CARD_W - 20, 10, bg);
+    md400_display_draw_card_panel(index, md400_display_clear_art(index), 10,
+                                  MD400_LCD_PRESS_Y, MD400_LCD_CARD_W - 20, 10, bg);
     md400_lcd_fill_rect(x + 13, y + MD400_LCD_PRESS_Y + 2,
                         MD400_LCD_CARD_W - 26, 6,
                         (!md400_ui_mode && md400_encoder_pressed[index]) ?
@@ -3723,6 +3932,7 @@ static void md400_display_draw_card_label(u8 index)
     u16 x;
     u16 y;
     u16 bg;
+    u8 clear_slot;
     const char *label;
 
     if (index >= 4) {
@@ -3730,7 +3940,7 @@ static void md400_display_draw_card_label(u8 index)
     }
     if (md400_display_card_is_gt(index)) {
         md400_display_gt_card_static(index);
-        md400_display_gt_card_dynamic(index);
+        md400_display_gt_card_dynamic(index, 1);
         md400_display_gt_card_border(index);
         return;
     }
@@ -3738,11 +3948,12 @@ static void md400_display_draw_card_label(u8 index)
     x = md400_display_card_x(index);
     y = MD400_LCD_CARD_Y;
     bg = md400_display_row_bg(index);
+    clear_slot = md400_display_clear_art(index);
 
-    md400_lcd_fill_rect(x + 4, y + 8, MD400_LCD_CARD_W - 8, 28, bg);
+    md400_display_draw_card_panel(index, clear_slot, 4, 8, MD400_LCD_CARD_W - 8, 28, bg);
     if (!md400_ui_mode) {
-        md400_lcd_fill_rect(x + 4, y + MD400_LCD_PRESS_Y - 34,
-                            MD400_LCD_CARD_W - 8, 26, bg);
+        md400_display_draw_card_panel(index, clear_slot, 4, MD400_LCD_PRESS_Y - 34,
+                                      MD400_LCD_CARD_W - 8, 26, bg);
         md400_display_draw_perform_assignments(index, x, y);
         return;
     }
@@ -3772,6 +3983,11 @@ static void md400_display_draw_card_full(u8 index)
     bg = md400_display_row_bg(index);
 
     md400_lcd_fill_rect(x, y, MD400_LCD_CARD_W, MD400_LCD_CARD_H, bg);
+    {
+        u8 slot = md400_display_card_art(index);
+
+        if (slot) md400_display_draw_card_art(index, slot, 0);
+    }
     md400_lcd_fill_rect(x + 4, y + 4, MD400_LCD_CARD_W - 8, 3,
                         md400_display_row_ink(index));
     if (!md400_ui_mode && md400_theme_minimal()) {
@@ -4343,7 +4559,6 @@ static void md400_daw_draw_card_full(u8 index)
  *   15 CUTOFF value   native Ableton cutoff pane (value 0..127)
  *   16 DIAL cx cy r value accent track background face pointer
  */
-#define MD400_DAW_RING_SIZE      1536
 #define MD400_DAW_DRAWS_PER_TICK 64  /* records per refresh tick ... */
 #define MD400_DAW_DRAW_BUDGET_MS 12  /* ... or until this much time is spent */
 #define MD400_DAW_OP_CLEAR       0x10
@@ -4377,7 +4592,6 @@ static u16 md400_cutoff_y[MD400_CUTOFF_W + 1];  /* Q4 pixel coordinates */
 #endif
 
 static u8 md400_daw_canvas;
-static u8 md400_daw_ring[MD400_DAW_RING_SIZE];
 static u16 md400_daw_ring_head;
 static u16 md400_daw_ring_tail;
 static u16 md400_daw_ring_used;
@@ -5308,13 +5522,41 @@ void md400_display_daw_set_accent(u16 color)
     local_irq_enable();
 }
 
+/* Free 128-byte pages of the SDK allocator. Heap blocks and task-stack
+ * backing share them, and the ROM allocator halts the chip when they run
+ * out, so the display tick keeps the lowest value seen (NanoBridge 0x66). */
+static u16 md400_pages_min = 0xffff;
+
+static u16 md400_display_free_pages(void)
+{
+#if defined(_MSC_VER)
+    return 0xffff; /* display emulator */
+#else
+    extern u32 pmalloc_get_unused_pages(void);
+    u32 pages = pmalloc_get_unused_pages();
+
+    return pages > 0xffff ? 0xffff : (u16)pages;
+#endif
+}
+
+void md400_display_page_stats(u16 *out)
+{
+    out[0] = md400_display_free_pages();
+    out[1] = md400_pages_min;
+}
+
 static void md400_display_refresh_tick(void *priv)
 {
     u8 i;
     u8 drained;
+    u8 draw_limit = MD400_DISPLAY_MAX_DRAWS_PER_TICK;
+    u8 art_paced = 0;
+    u32 art_started = 0;
+    u16 pages = md400_display_free_pages();
 
     (void)priv;
 
+    if (pages < md400_pages_min) md400_pages_min = pages;
     if (!md400_lcd_ready || md400_display_drawing) {
         return;
     }
@@ -5337,6 +5579,27 @@ static void md400_display_refresh_tick(void *priv)
         return;
     }
 
+    if (md400_art_redraw_ticks) {
+        md400_art_redraw_ticks--;
+        md400_display_drawing = 0;
+        return;
+    }
+    if (md400_display_art_visible() && md400_art_size() > MD400_ART_DIRECTORY) {
+        /* Leave time for MIDI and BLE between artwork regions. */
+        draw_limit = 1;
+        art_paced = 1;
+        art_started = sys_timer_get_ms();
+    }
+
+    if (!md400_screen_clear_dirty && md400_display_banner_visible()) {
+        u8 frame = md400_art_frame(MD400_ART_BANNER, sys_timer_get_ms() - md400_banner_start);
+
+        if (frame != md400_banner_frame) {
+            md400_banner_frame = frame;
+            md400_display_draw_banner(frame);
+        }
+    }
+
 #if CONFIG_MD400_UART0_RX_TEST_ENABLE
     if (md400_pixel_capture_requested) {
         local_irq_disable();
@@ -5350,7 +5613,7 @@ static void md400_display_refresh_tick(void *priv)
     /* Drain every pending dirty region in this tick so a multi-region update
      * (e.g. a full-screen repaint) paints in one pass instead of one region per
      * 30ms tick. */
-    for (drained = 0; drained < MD400_DISPLAY_MAX_DRAWS_PER_TICK; drained++) {
+    for (drained = 0; drained < draw_limit; drained++) {
     u8 draw_kind = 0;
     u8 draw_index = 0xff;
     u8 show_first_frame = 0;
@@ -5473,6 +5736,18 @@ static void md400_display_refresh_tick(void *priv)
             md400_lcd_backlight(1);
         }
     }
+    }
+    if (art_paced) {
+        /* A background region can take tens of ms. With a GT-1000 on BLE,
+         * parameter updates keep cards dirty, and back-to-back redraws
+         * starved the idle task until the watchdog reset the device. Rest
+         * for at least as long as the draw took. */
+        u32 spent = sys_timer_get_ms() - art_started;
+
+        if ((spent >= MD400_ART_BUSY_MS) && !md400_art_redraw_ticks) {
+            spent = spent / 30 + 1;
+            md400_art_redraw_ticks = (u8)(spent > 8 ? 8 : spent);
+        }
     }
 #if CONFIG_MD400_UART0_RX_TEST_ENABLE
     if (md400_pixel_capture_active) {
@@ -5781,6 +6056,18 @@ void md400_display_theme_set(const md400_theme_t *theme)
     if (md400_lcd_light_on) {
         md400_lcd_backlight(1);
     }
+}
+
+void md400_display_background_set(u8 enabled)
+{
+    local_irq_disable();
+    if (md400_background_enabled != !!enabled) {
+        md400_background_enabled = !!enabled;
+        if (md400_lcd_ready) {
+            md400_display_mark_full_screen_nolock();
+        }
+    }
+    local_irq_enable();
 }
 
 void md400_display_test_init(void)

@@ -32,6 +32,11 @@ pinned SDK. `build` creates the `.nexfoot` package offline in `dist/`.
 Replace the example toolchain path with your installation path.
 `Build_Nexfoot.bat` also accepts the build options on Windows.
 
+Before flashing, run the host checks: `python tools/art_test.py` tests the
+artwork store and decoder with AddressSanitizer, and `python tools/display_sim.py`
+renders the screens. The firmware link itself fails if RAM code crosses
+`NVRAM_LIMIT` or the heap, which also backs task stacks, drops below `0x4200`.
+
 ## Build a display or DAW integration
 
 Use the [widget API](docs/widgets.md) to build a firmware page, the
@@ -67,4 +72,5 @@ already be in UBOOT.
 - [GT-1000 integration and USB audio feasibility](docs/gt1000.md)
 - [GT-1000 USB MIDI research notes (Korean)](docs/gt1000-usb-research.md)
 - [Theme page](docs/theme.md)
+- [Chrome image studio (Korean)](docs/art-studio.md)
 - [Contributing](CONTRIBUTING.md)
