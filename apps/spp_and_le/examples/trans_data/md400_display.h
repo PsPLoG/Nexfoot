@@ -91,7 +91,8 @@ void md400_display_show_save_check(void);
 #define MD400_THEME_TARGET_BG      5
 #define MD400_THEME_TARGET_COUNT   6
 #define MD400_THEME_TARGET_IMAGE   MD400_THEME_TARGET_COUNT
-#define MD400_THEME_MENU_TARGET_COUNT (MD400_THEME_TARGET_COUNT + 1)
+#define MD400_THEME_TARGET_NAME    (MD400_THEME_TARGET_COUNT + 1) /* GT-1000 patch name ON/OFF */
+#define MD400_THEME_MENU_TARGET_COUNT (MD400_THEME_TARGET_COUNT + 2)
 #define MD400_THEME_STYLE_AUTO     0 /* GT-1000 cards as effect cards */
 #define MD400_THEME_STYLE_CLASSIC  1 /* every card as a plain value card */
 #define MD400_THEME_STYLE_MINIMAL  2 /* dark cards, coloured outline and text */
@@ -106,9 +107,13 @@ typedef struct {
 } md400_theme_t;
 void md400_display_theme_set(const md400_theme_t *theme);
 void md400_display_background_set(u8 enabled);
-/* Main-screen title shown instead of "MIDI" (uppercased, empty = "MIDI"). */
+/* Main-screen title shown instead of "MIDI" (empty = "MIDI"). A custom title
+ * is uppercased and fits left of the banner; a GT-1000 patch name keeps its
+ * case, may use 16 characters and hides the banner. The last call wins. */
 #define MD400_DISPLAY_TITLE_MAX 8
+#define MD400_DISPLAY_PATCH_NAME_MAX 16
 void md400_display_title_set(const char *title);
+void md400_display_patch_title_set(const char *name, u8 len);
 const char *md400_display_title(void);
 u8 md400_display_theme_color_count(void);
 /* Theme settings page roles: TARGET, COLOR (of that target), STYLE, LIGHT. */

@@ -1157,9 +1157,12 @@ static u8 md400_display_art_visible(void)
            !md400_boot_anim_active && !md400_shutdown_anim_active;
 }
 
+static u8 md400_title_patch; /* defined with the main-screen title below */
+
 static u8 md400_display_banner_visible(void)
 {
-    return md400_display_art_visible() &&
+    /* A GT-1000 patch name uses the banner's place in the top bar. */
+    return md400_display_art_visible() && !md400_title_patch &&
            !(md400_background_enabled && md400_art_full_background()) &&
            md400_art_present(MD400_ART_BANNER);
 }
@@ -2206,7 +2209,7 @@ static u8 md400_display_format_role_value(u8 index, int value, char *out)
         role = md400_ui_row_role[index];
         if (role == MD400_DISPLAY_ROLE_THEME_TARGET) {
             static const char *const targets[MD400_THEME_MENU_TARGET_COUNT] = {
-                "CARD1", "CARD2", "CARD3", "CARD4", "TOP", "BACK", "BG IMG",
+                "CARD1", "CARD2", "CARD3", "CARD4", "TOP", "BACK", "BG IMG", "GT NAME",
             };
             return md400_display_copy_text(out, targets[(value & 0x7f) %
                                                         MD400_THEME_MENU_TARGET_COUNT]);
@@ -2830,9 +2833,11 @@ static u8 md400_display_append_pedal_page(char *out, u8 len, u8 max_len)
     return len;
 }
 
-/* Custom main-screen title in place of "MIDI"; empty restores "MIDI". At most
- * MD400_DISPLAY_TITLE_MAX characters so it ends left of the animated banner. */
-static char md400_custom_title[MD400_DISPLAY_TITLE_MAX + 1];
+/* Main-screen title in place of "MIDI"; empty restores "MIDI". A custom title
+ * is at most MD400_DISPLAY_TITLE_MAX capitals so it ends left of the banner.
+ * A GT-1000 patch name (md400_title_patch) keeps its case, takes up to
+ * MD400_DISPLAY_PATCH_NAME_MAX characters and hides the banner. */
+static char md400_custom_title[MD400_DISPLAY_PATCH_NAME_MAX + 1];
 
 static void md400_display_top_bar_label(char *out, u8 max_len)
 {
@@ -2999,10 +3004,19 @@ static void md400_display_draw_top_bar(u8 full)
             md400_display_restore_top_rect(0, 0, MD400_LCD_TOP_LABEL_W,
                                            MD400_LCD_TOP_BAR_H, bar_bg, header_art);
         }
-        md400_lcd_draw_font_text(MD400_LCD_TOP_LABEL_X + first * 12,
-                                 MD400_LCD_TOP_LABEL_Y, label + first,
-                                 2, 2, bar_ink,
-                                 MD400_LCD_TOP_LABEL_MAX - first);
+        {
+            /* Patch names show real lowercase on the main screen only. */
+            u8 mixed = md400_lcd_font_mixed_case;
+
+            md400_lcd_font_mixed_case = mixed ||
+                (md400_title_patch && !md400_ui_mode &&
+                 !md400_foot_mode_pedal);
+            md400_lcd_draw_font_text(MD400_LCD_TOP_LABEL_X + first * 12,
+                                     MD400_LCD_TOP_LABEL_Y, label + first,
+                                     2, 2, bar_ink,
+                                     MD400_LCD_TOP_LABEL_MAX - first);
+            md400_lcd_font_mixed_case = mixed;
+        }
         md400_display_text_cache_copy(md400_top_bar_label_cache, label,
                                       sizeof(md400_top_bar_label_cache));
         md400_top_bar_label_valid = 1;
@@ -6075,22 +6089,40 @@ void md400_display_background_set(u8 enabled)
     local_irq_enable();
 }
 
-void md400_display_title_set(const char *title)
+static void md400_display_title_store(const char *title, u8 len, u8 patch)
 {
-    char next[MD400_DISPLAY_TITLE_MAX + 1];
+    char next[MD400_DISPLAY_PATCH_NAME_MAX + 1];
+    u8 max = patch ? MD400_DISPLAY_PATCH_NAME_MAX : MD400_DISPLAY_TITLE_MAX;
     u8 i;
 
-    for (i = 0; title && title[i] && i < MD400_DISPLAY_TITLE_MAX; i++) {
+    for (i = 0; title && i < len && title[i] && i < max; i++) {
         char c = title[i];
-        next[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+        if (c < 0x20 || c > 0x7e) c = ' ';
+        next[i] = (!patch && c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
     }
+    while (patch && i && next[i - 1] == ' ') i--; /* GT-1000 pads names */
     next[i] = 0;
     local_irq_disable();
+    if (patch != md400_title_patch) {
+        /* The banner appears or disappears: redraw the whole top bar. */
+        md400_title_patch = patch;
+        md400_display_mark_full_screen_nolock();
+    }
     if (memcmp(next, md400_custom_title, i + 1)) {
-        memcpy(md400_custom_title, next, sizeof(next));
+        memcpy(md400_custom_title, next, i + 1);
         md400_top_bar_dirty = 1;
     }
     local_irq_enable();
+}
+
+void md400_display_title_set(const char *title)
+{
+    md400_display_title_store(title, MD400_DISPLAY_TITLE_MAX, 0);
+}
+
+void md400_display_patch_title_set(const char *name, u8 len)
+{
+    md400_display_title_store(name, len, 1);
 }
 
 const char *md400_display_title(void)

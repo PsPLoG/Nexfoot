@@ -432,9 +432,18 @@ static void s_custom_title(void)
     s_perform_gt1000();
 }
 
+/* GT-1000 patch-name title: 16 characters, real lowercase, banner hidden. */
+static void s_gt_patch_name(void)
+{
+    s_art_midi();
+    md400_display_patch_title_set("Clean Crunch 01 ", 16);
+    sim_run_ms(400);
+}
+
 const sim_scenario_t sim_scenarios[] = {
     {"boot_animation", "Boot animation, 400 ms in", s_boot_animation},
     {"custom_title", "Main screen title NEXFOOT instead of MIDI", s_custom_title},
+    {"gt_patch_name", "GT-1000 patch name as title, banner hidden", s_gt_patch_name},
     {"perform", "Perform mode, CC/PB assignments, BLE connected", s_perform},
     {"perform_gt1000", "Perform mode with GT-1000 parameters", s_perform_gt1000},
     {"pedal_mode", "Pedal foot mode, page 1", s_pedal_mode},

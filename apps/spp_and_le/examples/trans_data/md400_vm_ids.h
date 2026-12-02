@@ -59,6 +59,7 @@
 #define MD400_VM_DAW_APP_FIRST_ID   250                     /* @journal app per host 1-2 */
 #define MD400_VM_DAW_APP_COUNT      2
 #define MD400_VM_TITLE_ID           252                     /* @journal "MD4N" + main-screen title */
+#define MD400_VM_TITLE_MODE_ID      253                     /* @journal "MD4M" + 0 custom text / 1 GT-1000 patch name */
 #define MD400_VM_JOURNAL_MIGRATION_ID 254                   /* @journal UBOOT layout migration seed */
 #define MD400_VM_JOURNAL_MIGRATED_ID 255                    /* @journal migration completion mark */
 
@@ -69,7 +70,7 @@
      ((id) >= 128 && (id) <= 249))
 /* Journal ids that never existed in the SDK VM: no fallback, no migration. */
 #define MD400_VM_JOURNAL_ONLY(id) \
-    (((id) >= 250 && (id) <= 252))
+    (((id) >= 250 && (id) <= 253))
 /* Journal bookkeeping records, never routed through syscfg_read/write. */
 #define MD400_VM_JOURNAL_INTERNAL(id) \
     (((id) >= 254 && (id) <= 255))

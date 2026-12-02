@@ -59,6 +59,7 @@ static void md400_gt_pump(void);
 static void md400_gt_card_values_push(void);
 static int md400_gt_send_connected(const u8 *msg, u8 len);
 static void md400_gt_watch_mark_dirty(void);
+static void md400_gt_request_refresh(void);
 #endif
 static void md400_gt_cache_store(u8 param, u8 raw, u8 apply_ui);
 
@@ -718,6 +719,7 @@ typedef struct {
 #define MD400_THEME_RECORD_VERSION 1
 #define MD400_THEME_DIRTY_APPEARANCE BIT(0)
 #define MD400_THEME_DIRTY_IMAGE BIT(1)
+#define MD400_THEME_DIRTY_TITLE BIT(2)
 typedef struct {
     u8 magic[4];   /* M D 4 T */
     u8 version;
@@ -730,6 +732,74 @@ static md400_theme_t md400_theme_state = {
 static u8 md400_theme_target;  /* THEME page cursor, not stored */
 static u8 md400_theme_background = 1;
 static u8 md400_theme_dirty;
+
+/* Main-screen title: the custom text (MD400_VM_TITLE_ID, "MD4N" + 8 bytes)
+ * or, in GT-1000 patch-name mode (MD400_VM_TITLE_MODE_ID, "MD4M" + mode),
+ * the current patch name. Until a name arrives the custom text stays,
+ * banner included. */
+static u8 md400_title_mode;    /* 0 = custom text, 1 = GT-1000 patch name */
+static u8 md400_gt_name_shown; /* a patch name currently replaces the custom text */
+static u8 md400_gt_name_valid; /* the current patch's name has been read */
+
+static u8 md400_title_read(char *out) /* out: MD400_DISPLAY_TITLE_MAX + 1 bytes */
+{
+    char record[4 + MD400_DISPLAY_TITLE_MAX];
+    u8 n = 0;
+
+    if (syscfg_read(MD400_VM_TITLE_ID, record, sizeof(record)) == (int)sizeof(record) &&
+        !memcmp(record, "MD4N", 4)) {
+        while (n < MD400_DISPLAY_TITLE_MAX && record[4 + n]) {
+            out[n] = record[4 + n];
+            n++;
+        }
+    }
+    out[n] = 0;
+    return n;
+}
+
+static void md400_title_show_custom(void)
+{
+    char title[MD400_DISPLAY_TITLE_MAX + 1];
+
+    md400_gt_name_shown = 0;
+    md400_title_read(title);
+    md400_display_title_set(title);
+}
+
+/* Show what the current mode asks for: the custom text now, or the patch
+ * name once the GT-1000 answers (the THEME page and NanoBridge both use it). */
+static void md400_title_mode_apply(void)
+{
+    if (!md400_title_mode) {
+        md400_title_show_custom();
+        return;
+    }
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+    md400_gt_name_valid = 0;
+    md400_gt_request_refresh();
+#endif
+}
+
+static void md400_title_mode_save(void)
+{
+    u8 record[5] = {'M', 'D', '4', 'M', md400_title_mode};
+    int ret = syscfg_write(MD400_VM_TITLE_MODE_ID, record, sizeof(record));
+
+    if (ret != (int)sizeof(record)) {
+        printf("[NEXFOOT_THEME] title mode store fail ret=%d\r\n", ret);
+    }
+}
+
+static void md400_title_load(void)
+{
+    u8 record[5];
+
+    if (syscfg_read(MD400_VM_TITLE_MODE_ID, record, sizeof(record)) == (int)sizeof(record) &&
+        !memcmp(record, "MD4M", 4) && record[4] <= 1) {
+        md400_title_mode = record[4];
+    }
+    md400_title_show_custom();
+}
 
 static void md400_theme_load(void)
 {
@@ -748,16 +818,7 @@ static void md400_theme_load(void)
     }
     md400_display_theme_set(&md400_theme_state);
     md400_display_background_set(md400_theme_background);
-    {
-        /* "MD4N" + title zero padded to MD400_DISPLAY_TITLE_MAX. */
-        char title[4 + MD400_DISPLAY_TITLE_MAX + 1];
-
-        if (syscfg_read(MD400_VM_TITLE_ID, title, sizeof(title) - 1) ==
-                (int)(sizeof(title) - 1) && !memcmp(title, "MD4N", 4)) {
-            title[sizeof(title) - 1] = 0;
-            md400_display_title_set(title + 4);
-        }
-    }
+    md400_title_load();
 }
 
 static void md400_theme_save_now(u8 dirty)
@@ -776,6 +837,9 @@ static void md400_theme_save_now(u8 dirty)
         if (ret != (int)sizeof(image)) {
             printf("[NEXFOOT_THEME] background store fail ret=%d\r\n", ret);
         }
+    }
+    if (dirty & MD400_THEME_DIRTY_TITLE) {
+        md400_title_mode_save();
     }
 }
 
@@ -2241,6 +2305,8 @@ enum {
     MD400_NB_CMD_ART_PAGES     = 0x66,  /* free 128-byte allocator pages: now, minimum */
     MD400_NB_CMD_TITLE_GET     = 0x67,  /* main-screen title shown instead of MIDI */
     MD400_NB_CMD_TITLE_SET     = 0x68,  /* payload: 0..8 printable ASCII bytes */
+    MD400_NB_CMD_TITLE_MODE_GET = 0x69, /* reply: mode, patch name shown, title on screen */
+    MD400_NB_CMD_TITLE_MODE_SET = 0x6A, /* payload: 0 custom text, 1 GT-1000 patch name */
     MD400_NB_CMD_WDT_TEST       = 0x7C,  /* debug build only: force watchdog reset */
     MD400_NB_CMD_DETACH_WEB     = 0x7D,
     MD400_NB_CMD_DETACH_UPDATE  = 0x7E,
@@ -8102,6 +8168,14 @@ static void md400_theme_apply_encoder(u8 editor_encoder, u8 value, u8 event)
             md400_theme_background = md400_theme_step(md400_theme_background, 2, value, event);
             md400_theme_dirty |= MD400_THEME_DIRTY_IMAGE;
             md400_display_background_set(md400_theme_background);
+        } else if (md400_theme_target == MD400_THEME_TARGET_NAME) {
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+            md400_title_mode = md400_theme_step(md400_title_mode, 2, value, event);
+#else
+            md400_title_mode = 0;
+#endif
+            md400_theme_dirty |= MD400_THEME_DIRTY_TITLE;
+            md400_title_mode_apply();
         } else {
             t->color[md400_theme_target] =
                 md400_theme_step(t->color[md400_theme_target],
@@ -8136,8 +8210,10 @@ static void md400_theme_apply_encoder(u8 editor_encoder, u8 value, u8 event)
     md400_display_theme_set(t);
     md400_ui_display_sync();
     printf("[NEXFOOT_THEME] target=%u value=%u style=%u light=%u\r\n",
-           (unsigned)md400_theme_target, (unsigned)(md400_theme_target == MD400_THEME_TARGET_IMAGE ?
-               md400_theme_background : t->color[md400_theme_target]),
+           (unsigned)md400_theme_target,
+           (unsigned)(md400_theme_target == MD400_THEME_TARGET_IMAGE ? md400_theme_background :
+                      md400_theme_target == MD400_THEME_TARGET_NAME ? md400_title_mode :
+                      t->color[md400_theme_target]),
            (unsigned)t->style, (unsigned)t->brightness);
 }
 
@@ -8794,10 +8870,13 @@ static void md400_ui_display_sync(void)
     }
 
     if (md400_edit_page_is_theme()) {
+        /* BG IMG and GT NAME are ON/OFF switches; the rest pick a colour. */
         u8 image = md400_theme_target == MD400_THEME_TARGET_IMAGE;
-        u8 role = image ? MD400_DISPLAY_ROLE_THEME_IMAGE : MD400_DISPLAY_ROLE_THEME_COLOR;
+        u8 name = md400_theme_target == MD400_THEME_TARGET_NAME;
+        u8 role = (image || name) ? MD400_DISPLAY_ROLE_THEME_IMAGE : MD400_DISPLAY_ROLE_THEME_COLOR;
         row0 = md400_theme_target;
-        row1 = image ? md400_theme_background : md400_theme_state.color[md400_theme_target];
+        row1 = image ? md400_theme_background : name ? md400_title_mode :
+               md400_theme_state.color[md400_theme_target];
         row2 = md400_theme_state.style;
         row3 = md400_theme_state.brightness;
         md400_display_ui_update_roles(MD400_UI_MODE_EDIT, row0, row1, row2, row3,
@@ -10556,6 +10635,7 @@ static void md400_gt_card_params_build(void)
 
 static void md400_gt_cache_invalidate(void)
 {
+    md400_gt_name_valid = 0; /* the old name stays on screen until the new one */
     memset(md400_gt_valid, 0, sizeof(md400_gt_valid));
     memset(md400_gt_card_type, 0xff, sizeof(md400_gt_card_type));
     md400_display_card_type_update(md400_gt_card_type);
@@ -10856,6 +10936,9 @@ static void md400_gt_reset(void)
     md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
     gt1000_rx_reset(&md400_gt_rx);
     md400_gt_cache_invalidate();
+    if (md400_gt_name_shown) {
+        md400_title_show_custom(); /* GT-1000 gone: back to the custom text */
+    }
 }
 
 static void md400_gt_handle_sysex(const u8 *msg, u8 len)
@@ -10901,6 +10984,13 @@ static void md400_gt_handle_sysex(const u8 *msg, u8 len)
         md400_gt_cache_invalidate();
         md400_gt_request_refresh();
         return;
+    }
+    if (addr == GT1000_ADDR_PATCH_NAME && data_len >= GT1000_PATCH_NAME_LEN) {
+        md400_gt_name_valid = 1;
+        if (md400_title_mode) {
+            md400_display_patch_title_set((const char *)data, GT1000_PATCH_NAME_LEN);
+            md400_gt_name_shown = 1;
+        }
     }
     start = gt1000_addr_linear(addr);
     for (i = 0; i < gt1000_param_count(); i++) {
@@ -10964,10 +11054,14 @@ static void md400_gt_refresh_step(void)
         }
         md400_gt_refresh_cursor = 0;
     }
-    while (md400_gt_refresh_cursor < MD400_ENCODER_COUNT + gt1000_param_count()) {
+    /* Cursor 0 reads the patch name, then card TYPEs, then parameters. */
+    while (md400_gt_refresh_cursor < 1 + MD400_ENCODER_COUNT + gt1000_param_count()) {
         i = md400_gt_refresh_cursor;
         size = 1;
-        if (i < MD400_ENCODER_COUNT) {
+        if (i == 0) {
+            addr = (md400_title_mode && !md400_gt_name_valid) ? GT1000_ADDR_PATCH_NAME : 0;
+            size = GT1000_PATCH_NAME_LEN;
+        } else if (--i < MD400_ENCODER_COUNT) {
             addr = (md400_gt_card_type[i] == 0xff) ? md400_gt_card_type_addr(i) : 0;
             if (addr) {
                 /* Read the start of the temporary block: SW followed by TYPE. */
@@ -10988,6 +11082,9 @@ static void md400_gt_refresh_step(void)
         }
     }
     md400_gt_refresh_cursor = MD400_GT_REFRESH_IDLE;
+    if (md400_title_mode && !md400_gt_name_valid) {
+        missing = 1;
+    }
     for (i = 0; i < MD400_ENCODER_COUNT; i++) {
         if (md400_gt_card_type_addr(i) && md400_gt_card_type[i] == 0xff) {
             missing = 1;
@@ -14398,11 +14495,42 @@ static u8 md400_nb_art(u8 cmd, const u8 *p, u8 length, u8 *reply, u8 *reply_len)
         break;
     case MD400_NB_CMD_TITLE_GET:
         {
-        const char *title = md400_display_title();
+        /* The stored custom text, even while a patch name is shown. */
+        char title[MD400_DISPLAY_TITLE_MAX + 1];
 
         if (length) return MD400_NB_STATUS_BAD_LENGTH;
-        for (n = 0; title[n]; n++) reply[n] = (u8)title[n];
+        n = md400_title_read(title);
+        for (i = 0; i < n; i++) reply[i] = (u8)title[i];
         *reply_len = n;
+        }
+        break;
+    case MD400_NB_CMD_TITLE_MODE_GET:
+        {
+        /* Mode, whether a patch name is on screen, then the title shown. */
+        const char *shown = md400_display_title();
+
+        if (length) return MD400_NB_STATUS_BAD_LENGTH;
+        reply[0] = md400_title_mode;
+        reply[1] = md400_gt_name_shown;
+        for (n = 0; shown[n]; n++) reply[2 + n] = (u8)shown[n] & 0x7f;
+        *reply_len = 2 + n;
+        }
+        break;
+    case MD400_NB_CMD_TITLE_MODE_SET:
+        {
+        u8 record[5] = {'M', 'D', '4', 'M', 0};
+
+        if (length != 1) return MD400_NB_STATUS_BAD_LENGTH;
+#if CONFIG_MD400_GT1000_SYNC_ENABLE
+        if (p[0] > 1) return MD400_NB_STATUS_BAD_VALUE;
+#else
+        if (p[0]) return MD400_NB_STATUS_BAD_VALUE;
+#endif
+        record[4] = p[0];
+        if (syscfg_write(MD400_VM_TITLE_MODE_ID, record, sizeof(record)) != sizeof(record))
+            return MD400_NB_STATUS_FLASH_ERROR;
+        md400_title_mode = p[0];
+        md400_title_mode_apply();
         }
         break;
     case MD400_NB_CMD_TITLE_SET:
@@ -14421,7 +14549,7 @@ static u8 md400_nb_art(u8 cmd, const u8 *p, u8 length, u8 *reply, u8 *reply_len)
         /* Fixed-size record, zero padded: VM reads must ask for the stored size. */
         if (syscfg_write(MD400_VM_TITLE_ID, record, sizeof(record)) != sizeof(record))
             return MD400_NB_STATUS_FLASH_ERROR;
-        md400_display_title_set(shown);
+        if (!md400_gt_name_shown) md400_display_title_set(shown);
         }
         break;
     case MD400_NB_CMD_ART_PAGES:
@@ -14503,6 +14631,8 @@ static void md400_nb_sysex_handle(const u8 *sysex, u16 len)
     case MD400_NB_CMD_ART_PAGES:
     case MD400_NB_CMD_TITLE_GET:
     case MD400_NB_CMD_TITLE_SET:
+    case MD400_NB_CMD_TITLE_MODE_GET:
+    case MD400_NB_CMD_TITLE_MODE_SET:
         status = md400_nb_art(cmd, payload, payload_len, reply, &reply_len);
         break;
     case MD400_NB_CMD_VIEW_SNAPSHOT:

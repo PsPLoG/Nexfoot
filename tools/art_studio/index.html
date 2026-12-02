@@ -67,8 +67,13 @@
 
       <section class="card" aria-labelledby="titleTitle">
         <h2 id="titleTitle"><span class="step">4</span>메인 화면 제목</h2>
+        <div class="title-mode" role="radiogroup" aria-label="제목 종류">
+          <label><input type="radio" name="titleMode" value="0" checked> 직접 입력</label>
+          <label><input type="radio" name="titleMode" value="1"> GT-1000 패치 이름</label>
+        </div>
+        <p class="hint" id="titleModeHelp" hidden>GT-1000이 연결되면 현재 패치 이름(최대 16자)을 대소문자 그대로 표시하고, 상단 배너는 숨겨요. 패치를 바꾸면 이름도 따라 바뀌어요. 연결 전 미리보기의 이름은 예시예요.</p>
         <label class="title-field">
-          <span>왼쪽 위 <b>MIDI</b> 대신 표시할 글자</span>
+          <span id="titleLabel">왼쪽 위 <b>MIDI</b> 대신 표시할 글자</span>
           <input id="title" type="text" maxlength="8" placeholder="MIDI" autocomplete="off" spellcheck="false">
         </label>
         <p class="hint" id="titleHelp">영문(대문자로 표시), 숫자, 공백과 <code>- / . : + % # ! ( ) _ = * ' , ? &amp;</code>, 최대 8자. 비우면 MIDI로 돌아가요.</p>

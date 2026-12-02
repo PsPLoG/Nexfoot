@@ -18,6 +18,9 @@
 /* Wire addresses used by the sync engine. */
 #define GT1000_ADDR_CURRENT_PATCH 0x00000000UL /* INTEGER4x4, DT1 on patch change */
 #define GT1000_ADDR_EDITOR_MODE   0x7F000001UL /* 1 = stream parameter changes */
+/* Temporary patch name: 16 ASCII characters, space padded. */
+#define GT1000_ADDR_PATCH_NAME    0x10000000UL
+#define GT1000_PATCH_NAME_LEN     16
 
 #define GT1000_PARAM_FLAG_SWITCH  0x01
 #define GT1000_PARAM_FLAG_SIGNED  0x02 /* shown as raw - 64 (e.g. TONE -50..+50) */
@@ -29,7 +32,7 @@
 #define GT1000_IDENTITY_REQ_LEN   6
 #define GT1000_RX_MAX             64
 /* Upper bound for gt1000_param_count(); sizes the firmware value mirror. */
-#define GT1000_PARAM_MAX          64
+#define GT1000_PARAM_MAX          48 /* gt1000_proto.c checks the table fits */
 
 typedef struct {
     char name[8];      /* up to 7 display characters + NUL */

@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 import {capacity, fullHeight, slots, word, u14, hash, packMidi, unpackMidi, bundle, unpackBundle,
         encodeAsset, decodeAsset} from './codec.mjs';
-import {font5x7} from './font.mjs';
+import {font5x7, font5x7Lower} from './font.mjs';
 
 const $ = id => document.getElementById(id);
 const prefix = [0x7d, 0x4e, 0x42, 1];
 const commands = {info: 0x61, read: 0x62, begin: 0x63, write: 0x64, commit: 0x65,
-                  titleGet: 0x67, titleSet: 0x68};
-const titleMax = 8;
+                  titleGet: 0x67, titleSet: 0x68, modeGet: 0x69, modeSet: 0x6a};
+const titleMax = 8, patchNameMax = 16, samplePatchName = 'Clean Crunch 01';
 const errors = {1: '체크섬 오류', 2: '전송 길이 오류', 3: '잘못된 값', 4: '이 펌웨어는 이미지 업로드를 지원하지 않아요', 5: '기기 사용 중'};
 let selected = 0, limit = capacity, stored = slots.map(() => null), drafts = new Map();
 const latestFormat = 3;
@@ -15,6 +15,8 @@ let format = latestFormat, preferHeader = false;
 let midi, session, busy = false, timer;
 // storedTitle: null = firmware without title support (or not connected yet).
 let storedTitle = null, titleSupported = false;
+// storedMode: 0 custom text, 1 GT-1000 patch name; null = firmware without the mode.
+let storedMode = null, deviceName = '';
 const lcdTemplate = new Image();
 const previewStyle = $('previewStyle');
 const files = new Map();
@@ -26,6 +28,9 @@ const includesHeader = bytes => bytes && bytes[2] * slots[1].width === fullHeigh
 const cleanTitle = text => [...text.toUpperCase()].filter(c => c in font5x7).join('').slice(0, titleMax).trimEnd();
 const draftTitle = () => cleanTitle($('title').value);
 const titleChanged = () => titleSupported && draftTitle() !== storedTitle;
+const draftMode = () => Number(document.querySelector('input[name=titleMode]:checked').value);
+const modeChanged = () => storedMode !== null && draftMode() !== storedMode;
+const setMode = mode => { document.querySelector(`input[name=titleMode][value="${mode}"]`).checked = true; };
 const needsNewFirmware = (bytes, i) => bytes && ((bytes[1] & 240) || (i === 1 && includesHeader(bytes)));
 
 function status(message, error = false) {
@@ -76,7 +81,14 @@ function controls() {
   $('connect').textContent = session ? '다시 연결' : '기기 연결';
   $('connect').disabled = busy;
   const artReady = drafts.size && size <= limit && !requiresUpdate;
-  $('upload').disabled = busy || !session || !(artReady || (titleChanged() && !drafts.size));
+  const titleReady = titleChanged() || modeChanged();
+  $('upload').disabled = busy || !session || !(artReady || (titleReady && !drafts.size));
+  const modeLocked = !!session && storedMode === null;
+  for (const radio of document.querySelectorAll('input[name=titleMode]'))
+    radio.disabled = busy || (modeLocked && radio.value === '1');
+  $('titleModeHelp').hidden = draftMode() !== 1;
+  $('titleLabel').innerHTML = draftMode() === 1 ? 'GT-1000이 연결되기 전에 표시할 글자' :
+      '왼쪽 위 <b>MIDI</b> 대신 표시할 글자';
   $('title').disabled = busy || (!!session && !titleSupported);
   $('titleHelp').textContent = session && !titleSupported ?
       '이 펌웨어는 제목 변경을 지원하지 않아요. 펌웨어를 업데이트해 주세요.' :
@@ -149,7 +161,8 @@ function preview() {
                                x, background.full ? headerH : 0, canvas.width);
   });
 
-  if (banner && !background?.full) {
+  const patchName = draftMode() === 1;
+  if (banner && !background?.full && !patchName) {
     function showBanner(i) {
       const frame = banner.frames[i];
       paint(banner, frame, 104, 0, bannerW, headerH, 0, 0, bannerW, false);
@@ -168,8 +181,10 @@ function preview() {
     probe.drawImage(lcdTemplate, 2, sourceY + 2, 1, 1, 0, 0, 1, 1);
     const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
     ctx.fillStyle = (r >> 3) * 2 + (g >> 2) * 2 + (b >> 3) > 120 ? '#000' : '#fff';
-    [...(draftTitle() || 'MIDI')].forEach((ch, i) => {
-      (font5x7[ch] || []).forEach((bits, row) => {
+    // Patch-name mode: the device's current name, or an example, in mixed case.
+    const text = patchName ? (deviceName || samplePatchName).slice(0, patchNameMax) : draftTitle() || 'MIDI';
+    [...text].forEach((ch, i) => {
+      (font5x7Lower[ch] || font5x7[ch] || []).forEach((bits, row) => {
         for (let col = 0; col < 5; col++)
           if (bits & (16 >> col)) ctx.fillRect(8 + i * 12 + col * 2, 7 + row * 2, 2, 2);
       });
@@ -235,6 +250,16 @@ $('connect').addEventListener('click', () => run(async () => {
   } catch {
     storedTitle = null;
     titleSupported = false;
+  }
+  try {
+    const reply = await candidate.request(commands.modeGet);
+    storedMode = reply[0] ? 1 : 0;
+    deviceName = reply[1] ? String.fromCharCode(...reply.slice(2)) : '';
+    if (!$('title').dataset.modeEdited) setMode(storedMode);
+  } catch {
+    storedMode = null;
+    deviceName = '';
+    if (draftMode() === 1) setMode(0);
   }
   if (!drafts.has(1)) preferHeader = !!includesHeader(stored[1]);
   if (format < 2 && $('colors').value === '32') $('colors').value = '16';
@@ -347,13 +372,23 @@ async function uploadTitle(device) {
   $('title').value = title;
 }
 
+async function uploadMode(device) {
+  const mode = draftMode();
+  status('제목 종류 저장 중…');
+  await device.request(commands.modeSet, [mode], 4000);
+  storedMode = mode;
+  if (!mode) deviceName = '';
+}
+
 $('upload').addEventListener('click', () => run(async () => {
   const device = session, assets = current(), data = bundle(assets);
   if (!device) return;
   if (!drafts.size) {
-    if (!titleChanged()) return;
-    await uploadTitle(device);
-    status('업로드 완료 · 메인 화면 제목이 바뀌었어요.');
+    if (!titleChanged() && !modeChanged()) return;
+    if (titleChanged()) await uploadTitle(device);
+    if (modeChanged()) await uploadMode(device);
+    status(storedMode === 1 ? '업로드 완료 · GT-1000이 연결되면 패치 이름이 표시돼요.' :
+        '업로드 완료 · 메인 화면 제목이 바뀌었어요.');
     return;
   }
   if (data.length > limit) return;
@@ -368,6 +403,7 @@ $('upload').addEventListener('click', () => run(async () => {
   stored = assets;
   drafts.clear();
   if (titleChanged()) await uploadTitle(device);
+  if (modeChanged()) await uploadMode(device);
   status('업로드 완료 · 첫 MIDI 화면에 적용됐어요.');
 }));
 
@@ -388,6 +424,11 @@ $('title').addEventListener('input', () => {
   controls();
 });
 $('title').addEventListener('change', () => { $('title').value = draftTitle(); });
+for (const radio of document.querySelectorAll('input[name=titleMode]')) radio.addEventListener('change', () => {
+  $('title').dataset.modeEdited = '1';
+  preview();
+  controls();
+});
 lcdTemplate.addEventListener('load', preview);
 lcdTemplate.addEventListener('error', () => {
   $('preview').hidden = true;

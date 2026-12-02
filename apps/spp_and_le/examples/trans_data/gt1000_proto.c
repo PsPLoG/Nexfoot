@@ -146,6 +146,10 @@ const uint8_t gt1000_identity_request[GT1000_IDENTITY_REQ_LEN] = {
 /* F0 41 dev | 00 00 00 4F | cmd */
 static const uint8_t gt1000_model_id[4] = {0x00, 0x00, 0x00, 0x4F};
 
+/* The firmware mirrors every parameter in GT1000_PARAM_MAX bytes of RAM. */
+typedef char gt1000_params_fit[(sizeof(gt1000_params) / sizeof(gt1000_params[0]) <=
+                                GT1000_PARAM_MAX) ? 1 : -1];
+
 uint8_t gt1000_param_count(void)
 {
     return (uint8_t)(sizeof(gt1000_params) / sizeof(gt1000_params[0]));
