@@ -66,7 +66,14 @@
 #define CONFIG_BT_SM_SUPPORT_ENABLE        1 //配置是否支持加密 (Windows BLE MIDI要求)
 #define CONFIG_BT_GATT_CLIENT_NUM          1 //配置主机client个数 (Nexfoot supports BLE MIDI central + peripheral)
 #define CONFIG_BT_GATT_SERVER_NUM          1 //配置从机server个数
+/* Experiment: keep the BLE MIDI central link (adapter) and a peripheral link
+ * (phone/PC editor) up together. Measure free pages (NanoBridge 0x66). */
+#define CONFIG_MD400_BLE_DUAL_TEST         0 /* 1.0.58 test: 2 links reserve ~7 pages at boot, 3-4 left, WDT resets */
+#if CONFIG_MD400_BLE_DUAL_TEST
+#define CONFIG_BT_GATT_CONNECTION_NUM      2
+#else
 #define CONFIG_BT_GATT_CONNECTION_NUM      1 //配置连接个数; central/peripheral role switching keeps only one BLE link active
+#endif
 #define CONFIG_MD400_BLE_CENTRAL_SCAN_DIAG 1 // print BLE MIDI central scan/GATT diagnostics
 
 //BLE 从机扩展搜索对方服务功能,需要打开GATT CLIENT

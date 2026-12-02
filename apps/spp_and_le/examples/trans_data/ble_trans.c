@@ -562,12 +562,47 @@ static void trans_role_stop(void)
     printf("[ROLE] =======================================================\n\n");
 }
 
+#if CONFIG_MD400_BLE_DUAL_TEST
+static u16 md400_dual_second_handle;
+
+/* With one link up, offer the other role: an adapter (central) link
+ * advertises for an editor; an editor (peripheral) link scans for the
+ * adapter. No role timeout runs while a link is up. */
+static void md400_dual_open_other_role(void)
+{
+    trans_role_timeout_del();
+    if (trans_con_handle && trans_con_handle == trans_comm_connected_handle) {
+        ble_gatt_server_adv_enable(0);
+        trans_role_scan_cfg_init_once();
+        trans_client_set_midi_scan_connect_enable(1);
+        ble_gatt_client_scan_enable(1);
+    } else {
+        trans_client_set_midi_scan_connect_enable(0);
+        ble_gatt_client_scan_enable(0);
+        trans_adv_config_set();
+        ble_gatt_server_adv_enable(1);
+    }
+}
+
+static void md400_dual_close_roles(void)
+{
+    trans_role_timeout_del();
+    trans_client_set_midi_scan_connect_enable(0);
+    ble_gatt_client_scan_enable(0);
+    ble_gatt_server_adv_enable(0);
+}
+#endif
+
 static void trans_role_on_connected(void)
 {
     printf("\n[ROLE] ========== Connection Established ==========\n");
     printf("[ROLE] Current mode: %s\n", trans_role_mode == TRANS_ROLE_MODE_CENTRAL ? "CLIENT" : "SERVER");
     printf("[ROLE] Stopping role switch mechanism...\n");
 
+#if CONFIG_MD400_BLE_DUAL_TEST
+    md400_dual_open_other_role();
+    return;
+#endif
     trans_role_timeout_del();
     trans_client_set_midi_scan_connect_enable(0);
     ble_gatt_client_scan_enable(0);
@@ -579,6 +614,12 @@ static void trans_role_on_connected(void)
 
 static void trans_role_on_disconnected(void)
 {
+#if CONFIG_MD400_BLE_DUAL_TEST
+    if (trans_comm_connected_handle) {          /* a failed attempt; one link is still up */
+        md400_dual_open_other_role();
+        return;
+    }
+#endif
     if (trans_role_mode == TRANS_ROLE_MODE_CENTRAL) {
         printf("[ROLE] CLIENT disconnected, advertise before retry\r\n");
         trans_role_enter_peripheral();
@@ -1048,6 +1089,13 @@ void trans_comm_connected_handle_on_connect(u16 conn_handle)
         return;
     }
     if (trans_comm_connected_handle && (trans_comm_connected_handle != conn_handle)) {
+#if CONFIG_MD400_BLE_DUAL_TEST
+        if (!md400_dual_second_handle || md400_dual_second_handle == conn_handle) {
+            md400_dual_second_handle = conn_handle;   /* both links up */
+            md400_dual_close_roles();
+            return;
+        }
+#endif
         ble_comm_disconnect(conn_handle);
         return;
     }
@@ -1070,6 +1118,19 @@ void trans_comm_connected_handle_on_disconnect(u16 conn_handle)
     if (!conn_handle) {
         return;
     }
+#if CONFIG_MD400_BLE_DUAL_TEST
+    if (md400_dual_second_handle == conn_handle) {
+        md400_dual_second_handle = 0;
+        md400_dual_open_other_role();
+        return;
+    }
+    if (trans_comm_connected_handle == conn_handle && md400_dual_second_handle) {
+        trans_comm_connected_handle = md400_dual_second_handle; /* the other link stays */
+        md400_dual_second_handle = 0;
+        md400_dual_open_other_role();
+        return;
+    }
+#endif
     if (trans_comm_connected_handle == conn_handle) {
         trans_comm_connected_handle = 0;
         ble_midi_disconnect_count++;
@@ -14348,7 +14409,15 @@ static u8 md400_nb_art(u8 cmd, const u8 *p, u8 length, u8 *reply, u8 *reply_len)
         md400_display_page_stats(pages);
         md400_put_u14(reply, pages[0] > 0x3fff ? 0x3fff : pages[0]);
         md400_put_u14(reply + 2, pages[1] > 0x3fff ? 0x3fff : pages[1]);
-        *reply_len = 4;
+        /* Links: primary, adapter-side server handle, second (dual test). */
+        md400_put_u14(reply + 4, trans_comm_connected_handle & 0x3fff);
+        md400_put_u14(reply + 6, trans_con_handle & 0x3fff);
+#if CONFIG_MD400_BLE_DUAL_TEST
+        md400_put_u14(reply + 8, md400_dual_second_handle & 0x3fff);
+#else
+        md400_put_u14(reply + 8, 0);
+#endif
+        *reply_len = 10;
         }
         break;
     }
