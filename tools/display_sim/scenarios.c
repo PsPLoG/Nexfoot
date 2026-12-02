@@ -334,8 +334,12 @@ static void s_art_midi(void)
     uint16_t at = sim_store_art(data, 3, palette, 0), offset;
     uint32_t hash = 2166136261u;
     for (offset = 0; offset < at; offset++) hash = (hash ^ data[offset]) * 16777619u;
+    /* One bank: a bad checksum is refused and leaves no artwork until the
+     * next verified upload, which must restore it. */
     if (!md400_art_begin(at) || !md400_art_write(0, data, at) ||
-        md400_art_commit(hash ^ 1) || md400_art_size() != at) abort();
+        md400_art_commit(hash ^ 1) || md400_art_size() != 0) abort();
+    if (!md400_art_begin(at) || !md400_art_write(0, data, at) ||
+        !md400_art_commit(hash) || md400_art_size() != at) abort();
     s_perform_gt1000();
     md400_display_art_changed();
     sim_run_ms(400);

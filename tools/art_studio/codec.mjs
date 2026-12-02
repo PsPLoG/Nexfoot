@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-export const capacity = 8176;
+// Largest store any firmware reports (one 16 KB bank since 1.0.57; 8,176 B before).
+export const capacity = 16368;
 export const fullHeight = 176;
 export const slots = [
   { name: '상단 배너', width: 124, height: 28 },

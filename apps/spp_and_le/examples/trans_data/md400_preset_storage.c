@@ -18,16 +18,24 @@ static volatile u32 write_epoch;
 
 static int read_flash(uint32_t at, void *buf, uint32_t len)
 {
-    int r;
-    static unsigned reads;
+    u8 *p = buf;
+    u32 n;
+    int ok = 1;
     if (at > MD400_FS_SIZE || len > MD400_FS_SIZE - at) return -1;
-    if (reads < 2) printf("[MD400_STORE] read %x %u\r\n", at, len);
-    /* Use the SDK mapped read, with its complete device-operation ABI.
-     * Avoid suspending SFC for every small journal header during a scan. */
-    r = norflash_read(NULL, buf, len, MD400_FS_BASE + at);
-    if (reads < 2) printf("[MD400_STORE] read result %d\r\n", r);
-    reads++;
-    return r == len ? 0 : -1;
+    /* A raw read takes the flash out of execute mode. If a BLE interrupt or
+     * task preempts it and runs flash-resident code, the chip stalls until
+     * the watchdog resets it. Read at most 48 bytes with IRQs off; the SDK
+     * driver skips its mutex in that state (docs/bd19-memory-guide.md). */
+    while (ok && len) {
+        n = len > 48 ? 48 : len;
+        local_irq_disable();
+        ok = norflash_read(NULL, p, n, MD400_FS_BASE + at) == (int)n;
+        local_irq_enable();
+        p += n;
+        at += n;
+        len -= n;
+    }
+    return ok ? 0 : -1;
 }
 static int program_flash(uint32_t at, const void *buf, uint32_t len)
 {

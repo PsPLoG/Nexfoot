@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 #define MD400_ART_BASE 0x7a000u
-#define MD400_ART_BANK 8192u
+#define MD400_ART_BANK 16384u /* one bank: the whole 0x7a000 reserved area */
+#define MD400_ART_OLD_BANK 8192u /* bank size before 1.0.57, for migration */
 #define MD400_ART_CAPACITY (MD400_ART_BANK - 16u)
 #define MD400_ART_SLOTS 6
 #define MD400_ART_DIRECTORY (MD400_ART_SLOTS * 4)

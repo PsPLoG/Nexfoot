@@ -74,6 +74,8 @@ typedef struct {
 } ref_asset_t;
 
 static ref_asset_t refs[MD400_ART_SLOTS];
+static uint32_t bundle_cap = MD400_ART_CAPACITY; /* lowered to fit an old 8 KB bank */
+static int literal_heavy; /* long literal runs: bundles above 8 KB */
 static uint8_t bundle[MD400_ART_CAPACITY + 64];
 
 static uint16_t slot_width(int slot) { return slot == MD400_ART_BANNER ? 124 : slot == MD400_ART_BACKGROUND ? 320 : 80; }
@@ -84,7 +86,7 @@ static uint32_t encode_frame(uint8_t *out, uint32_t room, uint8_t *packed, uint3
 {
     uint32_t produced = 0, at = 0, n, i, d;
     while (produced < size) {
-        uint32_t left = size - produced, kind = pick(10);
+        uint32_t left = size - produced, kind = literal_heavy ? 9 : pick(10);
         if (lz && produced >= 3 && kind < 4) {                  /* back-reference */
             n = 3 + pick(32);
             if (n > left) n = left;
@@ -106,7 +108,7 @@ static uint32_t encode_frame(uint8_t *out, uint32_t room, uint8_t *packed, uint3
             at++;
         } else {
 literal:
-            n = 1 + pick(left < 8 ? left : 8);
+            n = 1 + pick(left < (literal_heavy ? 128u : 8u) ? left : (literal_heavy ? 128u : 8u));
             if (at + 1 + n > room) return 0;
             out[at++] = (uint8_t)(n - 1);
             for (i = 0; i < n; i++) packed[produced++] = out[at++] = (uint8_t)rnd();
@@ -159,7 +161,7 @@ static uint32_t make_bundle(void)
         r->frames = slot == MD400_ART_BANNER ? 1 + pick(MAX_FRAMES) : 1;
         r->packed_size = ((uint32_t)r->width * r->height * r->bits + 7) / 8;
         for (n = 0; n < (2u << r->bits); n++) r->palette[n] = (uint8_t)rnd();
-        if (at + 4 + (2u << r->bits) > MD400_ART_CAPACITY) { r->frames = 0; continue; }
+        if (at + 4 + (2u << r->bits) > bundle_cap) { r->frames = 0; continue; }
         bundle[at++] = (uint8_t)r->width;
         bundle[at++] = (uint8_t)((r->width >> 8) | ((r->bits == 4 && !r->lz && pick(2) ? 0 : r->bits) << 4) |
                                  (r->lz ? 0x80 : 0));
@@ -169,9 +171,9 @@ static uint32_t make_bundle(void)
         at += 2u << r->bits;
         for (f = 0; f < r->frames; f++) {
             uint32_t length;
-            if (at + 3 > MD400_ART_CAPACITY) break;
+            if (at + 3 > bundle_cap) break;
             bundle[at] = (uint8_t)(1 + pick(20));
-            length = encode_frame(bundle + at + 3, MD400_ART_CAPACITY - at - 3, r->packed[f],
+            length = encode_frame(bundle + at + 3, bundle_cap - at - 3, r->packed[f],
                                   r->packed_size, r->lz);
             if (!length) break;
             bundle[at + 1] = (uint8_t)length;
@@ -253,6 +255,95 @@ static void draw_and_compare(int slot)
     }
 }
 
+
+/* ---- migration from the two 8 KB banks used before 1.0.57 -------------- */
+static void old_bank(uint32_t offset, uint32_t length, uint32_t generation)
+{
+    uint8_t *h = flash + offset;
+    uint32_t hash = fnv(bundle, length), i;
+    memset(h, 0xff, MD400_ART_OLD_BANK);
+    memcpy(h + 16, bundle, length);
+    for (i = 0; i < 4; i++) {
+        h[i] = (uint8_t)(0x31545241u >> (8 * i));
+        h[4 + i] = (uint8_t)(generation >> (8 * i));
+        h[12 + i] = (uint8_t)(hash >> (8 * i));
+    }
+    h[8] = (uint8_t)length; h[9] = (uint8_t)(length >> 8); h[10] = h[11] = 0;
+}
+
+static uint32_t snapshot_bundle(uint8_t *copy)
+{
+    uint32_t length;
+    bundle_cap = MD400_ART_OLD_BANK - 16;
+    length = make_bundle();
+    bundle_cap = MD400_ART_CAPACITY;
+    memcpy(copy, bundle, length);
+    return length;
+}
+
+static void check_active(const uint8_t *want, uint32_t length, const char *name)
+{
+    uint8_t got[64];
+    uint32_t off;
+    CHECK(md400_art_size() == length, "%s: size %u want %u", name, md400_art_size(), length);
+    for (off = 0; off < length && failures < 20; off += sizeof(got)) {
+        uint16_t n = (uint16_t)(length - off > sizeof(got) ? sizeof(got) : length - off);
+        CHECK(md400_art_read((uint16_t)off, got, n) && !memcmp(got, want + off, n), "%s: data at %u", name, off);
+    }
+}
+
+static void migration_tests(void)
+{
+    static uint8_t a[MD400_ART_CAPACITY], b[MD400_ART_CAPACITY];
+    uint32_t la = snapshot_bundle(a), lb = snapshot_bundle(b), lc, i;
+    static const uint8_t erased[16] = {0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+                                       0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff};
+
+    memset(flash, 0xff, sizeof(flash));                    /* newer image in the second bank */
+    memcpy(bundle, a, la); old_bank(0, la, 5);
+    memcpy(bundle, b, lb); old_bank(MD400_ART_OLD_BANK, lb, 6);
+    md400_art_init();
+    check_active(b, lb, "second newer");
+    CHECK(!memcmp(flash + MD400_ART_OLD_BANK, erased, 16), "old second header not erased");
+    md400_art_init();                                      /* idempotent */
+    check_active(b, lb, "second newer, reboot");
+
+    memset(flash, 0xff, sizeof(flash));                    /* newer image already first */
+    memcpy(bundle, a, la); old_bank(0, la, 9);
+    memcpy(bundle, b, lb); old_bank(MD400_ART_OLD_BANK, lb, 8);
+    md400_art_init();
+    check_active(a, la, "first newer");
+    CHECK(!memcmp(flash + MD400_ART_OLD_BANK, erased, 16), "stale second header kept");
+
+    memset(flash, 0xff, sizeof(flash));                    /* only the second bank */
+    memcpy(bundle, b, lb); old_bank(MD400_ART_OLD_BANK, lb, 1);
+    md400_art_init();
+    check_active(b, lb, "second only");
+
+    memset(flash, 0xff, sizeof(flash));                    /* corrupted second bank */
+    memcpy(bundle, a, la); old_bank(0, la, 1);
+    memcpy(bundle, b, lb); old_bank(MD400_ART_OLD_BANK, lb, 2);
+    flash[MD400_ART_OLD_BANK + 40] ^= 0x55;
+    md400_art_init();
+    check_active(a, la, "second corrupt");
+
+    /* A large single-bank upload spans the old second bank: never migrate it. */
+    literal_heavy = 1;
+    for (i = 0; i < 40; i++) {
+        lc = make_bundle();
+        if (lc > MD400_ART_OLD_BANK) break;
+    }
+    literal_heavy = 0;
+    if (lc > MD400_ART_OLD_BANK) {
+        memcpy(b, bundle, lc);
+        CHECK(upload(bundle, lc, fnv(bundle, lc)), "large upload rejected");
+        md400_art_init();
+        check_active(b, lc, "large single bank");
+    } else {
+        CHECK(0, "no bundle above 8 KB generated");
+    }
+}
+
 int main(int argc, char **argv)
 {
     int valid = argc > 1 ? atoi(argv[1]) : 300, fuzz = argc > 2 ? atoi(argv[2]) : 3000;
@@ -299,6 +390,8 @@ int main(int argc, char **argv)
                            workspace_mem, 1536, sink, &rect);
         }
     }
+
+    migration_tests();
 
     printf("art_test: %d valid bundles, %d region draws, %d corrupted uploads (%d accepted): %s\n",
            valid, draws, fuzz, accepted, failures ? "FAILED" : "ok");

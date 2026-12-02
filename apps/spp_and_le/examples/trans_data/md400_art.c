@@ -7,7 +7,7 @@ extern int norflash_read(void *, void *, uint32_t, uint32_t);
 extern int norflash_write(void *, const void *, uint32_t, uint32_t);
 extern int norflash_ioctl(void *, uint32_t, uint32_t);
 
-/* Bank header: magic, generation, little-endian length, reserved, FNV-1a.
+/* One bank fills the reserved area. Header: magic, generation, little-endian length, reserved, FNV-1a.
  * Magic is written last. Bundle: six contiguous {offset,size} LE16 pairs,
  * then assets. Asset: width in low 12 bits (LE16), height, frame count,
  * then 2^bits RGB565 BE entries. Width bits 12-14 encode bits/index (zero
@@ -42,7 +42,6 @@ static void put32(uint8_t *p, uint32_t n)
     uint8_t i;
     for (i = 0; i < 4; i++, n >>= 8) p[i] = (uint8_t)n;
 }
-static uint32_t base(uint8_t bank) { return MD400_ART_BASE + (uint32_t)bank * MD400_ART_BANK; }
 #ifdef _MSC_VER
 #define art_irq_disable() do { } while (0) /* display emulator */
 #define art_irq_enable() do { } while (0)
@@ -262,27 +261,57 @@ static int bundle_hash(uint32_t at, uint16_t length, uint32_t *result)
 
 static int banks_ready(void)
 {
-    if (!banks) banks = calloc(2, sizeof(*banks));
+    if (!banks) banks = calloc(1, sizeof(*banks));
     return banks != NULL; /* No artwork without its bank table. */
+}
+
+/* Valid committed bank at `at` holding at most `limit` bundle bytes? */
+static int bank_valid(uint32_t at, uint16_t limit, uint8_t *h)
+{
+    uint16_t length;
+    uint32_t hash;
+    if (!read_at(at, h, ART_HEADER) || dword(h) != ART_MAGIC) return 0;
+    length = word(h + 8);
+    return length >= MD400_ART_DIRECTORY && length <= limit &&
+           bundle_hash(at + ART_HEADER, length, &hash) && hash == dword(h + 12);
+}
+
+/* Firmware before the single bank kept two 8 KB banks; the newer one may be
+ * the second. Move it to the front once, header last, then erase the old
+ * second header so it can never be mistaken for data again. A power cut in
+ * here loses the artwork, never the firmware or presets. */
+static void migrate_two_banks(void)
+{
+    uint8_t first[ART_HEADER], second[ART_HEADER], buf[48];
+    uint32_t from = MD400_ART_BASE + MD400_ART_OLD_BANK, to = MD400_ART_BASE, pos, total;
+    int have_first = bank_valid(MD400_ART_BASE, MD400_ART_CAPACITY, first);
+    uint16_t n;
+
+    if (have_first && word(first + 8) > MD400_ART_OLD_BANK - ART_HEADER) return; /* single-bank data */
+    if (!read_at(from, second, 4) || dword(second) != ART_MAGIC) return;
+    if (bank_valid(from, MD400_ART_OLD_BANK - ART_HEADER, second) &&
+        (!have_first || (int32_t)(dword(second + 4) - dword(first + 4)) > 0)) {
+        total = ART_HEADER + word(second + 8);
+        if (norflash_ioctl(0, 200, to) || norflash_ioctl(0, 200, to + ART_SECTOR)) return;
+        for (pos = ART_HEADER; pos < total; pos += n) {
+            n = (uint16_t)(total - pos > sizeof(buf) ? sizeof(buf) : total - pos);
+            if (!read_at(from + pos, buf, n) || !write_at(to + pos, buf, n)) return;
+        }
+        if (!write_at(to + 4, second + 4, ART_HEADER - 4) || !write_at(to, second, 4)) return;
+    }
+    norflash_ioctl(0, 200, from);
 }
 
 void md400_art_init(void)
 {
-    uint8_t bank, h[ART_HEADER];
-    uint16_t length;
-    uint32_t at, hash;
+    uint8_t h[ART_HEADER];
+    active = 2;
     if (!banks_ready()) return;
-    for (bank = 0; bank < 2; bank++) {
-        at = base(bank);
-        if (!read_at(at, h, sizeof(h)) || dword(h) != ART_MAGIC) continue;
-        length = word(h + 8);
-        if (length < MD400_ART_DIRECTORY || length > MD400_ART_CAPACITY ||
-            !bundle_hash(at + ART_HEADER, length, &hash) || hash != dword(h + 12) ||
-            !bundle_load(&banks[bank], at + ART_HEADER, length)) continue;
-        banks[bank].generation = dword(h + 4);
-        if (active == 2 || (int32_t)(banks[bank].generation - banks[active].generation) > 0)
-            active = bank;
-    }
+    migrate_two_banks();
+    if (!bank_valid(MD400_ART_BASE, MD400_ART_CAPACITY, h) ||
+        !bundle_load(&banks[0], MD400_ART_BASE + ART_HEADER, word(h + 8))) return;
+    banks[0].generation = dword(h + 4);
+    active = 0;
 }
 
 uint16_t md400_art_size(void) { return active < 2 ? banks[active].length : 0; }
@@ -294,23 +323,28 @@ int md400_art_read(uint16_t offset, void *data, uint16_t length)
            read_at(banks[bank].base + offset, data, length);
 }
 
+/* One bank: an upload replaces the artwork in place. Drawing stops until a
+ * verified commit; an interrupted upload leaves no artwork (presets and
+ * firmware are elsewhere), and the next upload simply starts over. */
 int md400_art_begin(uint16_t length)
 {
-    uint8_t next = active == 0 ? 1 : 0;
+    uint32_t at;
     if (!banks_ready() || length < MD400_ART_DIRECTORY || length > MD400_ART_CAPACITY) return 0;
     staging = 2;
-    if (norflash_ioctl(0, 200, base(next)) ||
-        norflash_ioctl(0, 200, base(next) + ART_SECTOR)) return 0;
+    if (active < 2) banks[0].generation++;
+    active = 2;
+    for (at = 0; at < MD400_ART_BANK; at += ART_SECTOR)
+        if (norflash_ioctl(0, 200, MD400_ART_BASE + at)) return 0;
     expected = length;
     received = 0;
-    staging = next;
+    staging = 0;
     return 1;
 }
 
 int md400_art_write(uint16_t offset, const uint8_t *data, uint16_t length)
 {
     if (staging >= 2 || offset != received || length > expected - received) return 0;
-    if (!write_at(base(staging) + ART_HEADER + received, data, length)) {
+    if (!write_at(MD400_ART_BASE + ART_HEADER + received, data, length)) {
         staging = 2;
         return 0;
     }
@@ -320,21 +354,19 @@ int md400_art_write(uint16_t offset, const uint8_t *data, uint16_t length)
 
 int md400_art_commit(uint32_t checksum)
 {
-    uint8_t bank = staging, h[ART_HEADER] = {0};
-    uint32_t hash, at;
-    if (bank >= 2 || received != expected) return 0;
+    uint8_t h[ART_HEADER] = {0};
+    uint32_t hash, at = MD400_ART_BASE;
+    if (staging >= 2 || received != expected) return 0;
     staging = 2;
-    at = base(bank);
-    if (!bundle_load(&banks[bank], at + ART_HEADER, expected) ||
+    if (!bundle_load(&banks[0], at + ART_HEADER, expected) ||
         !bundle_hash(at + ART_HEADER, expected, &hash) || hash != checksum) return 0;
-    banks[bank].generation = active < 2 ? banks[active].generation + 1 : 1;
     put32(h, ART_MAGIC);
-    put32(h + 4, banks[bank].generation);
+    put32(h + 4, banks[0].generation);
     h[8] = (uint8_t)expected;
     h[9] = (uint8_t)(expected >> 8);
     put32(h + 12, hash);
     if (!write_at(at + 4, h + 4, ART_HEADER - 4) || !write_at(at, h, 4)) return 0;
-    active = bank;
+    active = 0;
     return 1;
 }
 
