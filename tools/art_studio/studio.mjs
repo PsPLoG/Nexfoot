@@ -64,6 +64,7 @@ function controls() {
   const requiresUpdate = (format < 2 && assets.some(needsNewFirmware)) ||
                          (format === 2 && headerFilled && !!assets[0]);
   $('device').textContent = session ? session.output.name : 'USB 연결 대기';
+  $('device').classList.toggle('connected', !!session);
   $('connect').textContent = session ? '다시 연결' : '기기 연결';
   $('connect').disabled = busy;
   $('upload').disabled = busy || !session || !drafts.size || size > limit || requiresUpdate;
@@ -157,7 +158,8 @@ async function run(action) {
 }
 
 $('connect').addEventListener('click', () => run(async () => {
-  if (!navigator.requestMIDIAccess) throw Error('크롬에서 localhost 주소로 페이지를 열어 주세요.');
+  if (!navigator.requestMIDIAccess || !isSecureContext)
+    throw Error('Chrome 또는 Edge에서 HTTPS(또는 localhost) 주소로 열어 주세요.');
   session = null;
   format = latestFormat;
   status('Nexfoot USB MIDI 포트를 확인하는 중…');
@@ -259,6 +261,18 @@ $('file').addEventListener('change', () => {
   $('file').value = '';
   if (file) run(() => convert(file));
 });
+const drop = $('drop');
+for (const type of ['dragenter', 'dragover']) drop.addEventListener(type, event => {
+  event.preventDefault();
+  if (!busy) drop.classList.add('over');
+});
+for (const type of ['dragleave', 'drop']) drop.addEventListener(type, () => drop.classList.remove('over'));
+drop.addEventListener('drop', event => {
+  event.preventDefault();
+  const file = event.dataTransfer?.files?.[0];
+  if (file && !busy) run(() => convert(file));
+});
+$('secureNotice').hidden = !!navigator.requestMIDIAccess && isSecureContext;
 for (const key of ['scale','colors','frames']) $(key).addEventListener('change', () => {
   const file = files.get(selected);
   if (file) run(() => convert(file));

@@ -3,53 +3,99 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Nexfoot 첫 MIDI 화면의 배너, 메인 배경, 스위치 배경을 브라우저에서 바꿉니다.">
 <title>Nexfoot 이미지 스튜디오</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2316a34a'/%3E%3Crect x='7' y='10' width='18' height='12' rx='2' fill='none' stroke='white' stroke-width='2.5'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<header class="topbar">
+  <div class="title">
+    <span class="brand">NEXFOOT</span>
+    <h1>이미지 스튜디오</h1>
+  </div>
+  <div class="connection">
+    <span class="pill" id="device" aria-live="polite">USB 연결 대기</span>
+    <button id="connect" type="button" class="primary">기기 연결</button>
+  </div>
+</header>
+
 <main>
-  <header>
-    <div><span class="brand">NEXFOOT</span><h1>이미지 스튜디오</h1></div>
-    <div class="device"><span id="device">USB 연결 대기</span><button id="connect" type="button">기기 연결</button></div>
-  </header>
+  <p id="secureNotice" class="notice" hidden>
+    기기 연결에는 Web MIDI가 필요해요. Chrome 또는 Edge에서 이 페이지를 HTTPS 주소로 열어 주세요.
+    변환과 미리보기는 지금도 쓸 수 있어요.
+  </p>
+
   <div class="layout">
-    <section class="panel editor" aria-label="이미지 설정">
-      <h2>이미지 위치</h2>
-      <div id="slots" class="slots" role="group" aria-label="이미지 위치"></div>
-      <label class="file">
-        <span>이미지 선택</span>
-        <small id="fileHelp">PNG, JPEG, WebP 또는 GIF</small>
-        <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
-      </label>
-      <div class="controls">
-        <label>저장 해상도<select id="scale"><option value="1">원래 크기</option><option value="2" selected>1/2 크기</option><option value="4">1/4 크기</option></select></label>
-        <label>최대 색상 수<select id="colors"><option value="32">32색</option><option value="16" selected>16색</option><option value="8">8색</option><option value="4">4색</option></select></label>
-      </div>
-      <label class="header-option" id="headerControl" hidden><input id="includeHeader" type="checkbox"> 메인 배경을 헤더까지 채우기</label>
-      <label class="frame-count" id="frameControl">GIF 최대 프레임<select id="frames"><option value="24">24</option><option value="16" selected>16</option><option value="8">8</option><option value="4">4</option><option value="1">1 (정지 이미지)</option></select></label>
-      <div class="actions"><button id="remove" type="button" class="quiet">이 이미지 지우기</button><button id="undo" type="button" class="quiet">변경 취소</button></div>
-    </section>
-    <section class="panel preview" aria-labelledby="previewTitle">
-      <div class="preview-heading">
-        <h2 id="previewTitle">첫 MIDI 화면 미리보기</h2>
-        <div class="preview-options">
-          <label>화면 예시<select id="previewMode"><option value="0">MIDI</option><option value="1" selected>GTX</option></select></label>
+    <div class="steps">
+      <section class="card" aria-labelledby="slotTitle">
+        <h2 id="slotTitle"><span class="step">1</span>바꿀 위치</h2>
+        <div id="slots" class="slots" role="group" aria-labelledby="slotTitle"></div>
+      </section>
+
+      <section class="card" aria-labelledby="imageTitle">
+        <h2 id="imageTitle"><span class="step">2</span>이미지</h2>
+        <label class="drop" id="drop">
+          <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+          <span class="drop-title">이미지를 끌어 놓거나 눌러서 선택</span>
+          <small id="fileHelp">PNG, JPEG, WebP 또는 GIF</small>
+        </label>
+        <div class="actions">
+          <button id="undo" type="button" class="ghost">변경 취소</button>
+          <button id="remove" type="button" class="ghost danger">이 위치 비우기</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="optionTitle">
+        <h2 id="optionTitle"><span class="step">3</span>변환 설정</h2>
+        <div class="fields">
+          <label>저장 해상도
+            <select id="scale"><option value="1">원래 크기</option><option value="2" selected>1/2 크기</option><option value="4">1/4 크기</option></select>
+          </label>
+          <label>최대 색상 수
+            <select id="colors"><option value="32">32색</option><option value="16" selected>16색</option><option value="8">8색</option><option value="4">4색</option></select>
+          </label>
+          <label id="frameControl">GIF 최대 프레임
+            <select id="frames"><option value="24">24</option><option value="16" selected>16</option><option value="8">8</option><option value="4">4</option><option value="1">1 (정지 이미지)</option></select>
+          </label>
+        </div>
+        <label class="check" id="headerControl" hidden>
+          <input id="includeHeader" type="checkbox"> 메인 배경을 헤더까지 채우기
+        </label>
+        <p class="hint">해상도와 색상 수를 낮추면 용량이 줄어요. 이미지는 화면 비율에 맞게 가운데를 잘라 써요.</p>
+      </section>
+    </div>
+
+    <section class="card preview" aria-labelledby="previewTitle">
+      <div class="preview-head">
+        <h2 id="previewTitle"><span class="step">4</span>미리보기와 업로드</h2>
+        <div class="segmented">
+          <label>화면<select id="previewMode"><option value="0">MIDI</option><option value="1" selected>GTX</option></select></label>
           <label>스타일<select id="previewStyle"><option value="0">AUTO</option><option value="1">MINIMAL</option><option value="2">CLASSIC</option><option value="3">CLEAR</option></select></label>
         </div>
       </div>
-      <div class="preview-window">
+      <div class="lcd">
         <canvas id="preview" width="320" height="176" role="img" aria-label="이미지를 적용한 첫 MIDI 화면"></canvas>
         <p id="previewError" hidden>화면 미리보기를 불러오지 못했어요.</p>
       </div>
-      <p class="preview-note">라벨과 노브 값은 예시입니다.</p>
+      <p class="hint">라벨과 노브 값은 예시예요. LCD는 RGB565라서 색이 조금 다를 수 있어요.</p>
       <p id="details" class="details"></p>
-      <div class="space"><label for="usage">기기 저장 공간</label><output id="total"></output></div>
-      <progress id="usage" max="8176" value="0"></progress>
-      <p id="remaining" class="details"></p>
+
+      <div class="meter">
+        <div class="meter-head"><label for="usage">기기 저장 공간</label><output id="total"></output></div>
+        <progress id="usage" max="8176" value="0"></progress>
+        <p id="remaining" class="details"></p>
+      </div>
+
       <p id="status" class="status" role="status" aria-live="polite"></p>
-      <button id="upload" type="button" disabled>변경 내용 업로드</button>
+      <button id="upload" type="button" class="primary wide" disabled>변경 내용 업로드</button>
     </section>
   </div>
+
+  <footer>
+    Nexfoot community firmware ·
+    이미지 변환은 이 브라우저에서만 처리되고, 업로드할 때 USB로 기기에 전송돼요.
+  </footer>
 </main>
 <script type="module" src="studio.mjs"></script>
 </body>

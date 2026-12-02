@@ -36,6 +36,8 @@ Before flashing, run the host checks: `python tools/art_test.py` tests the
 artwork store and decoder with AddressSanitizer, and `python tools/display_sim.py`
 renders the screens. The firmware link itself fails if RAM code crosses
 `NVRAM_LIMIT` or the heap, which also backs task stacks, drops below `0x4200`.
+The [BD19 memory guide](docs/bd19-memory-guide.md) explains these limits and
+how to debug a freeze.
 
 ## Build a display or DAW integration
 

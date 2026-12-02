@@ -4,16 +4,18 @@ Chrome에서 첫 MIDI 화면의 상단 배너, 메인 배경, 스위치 1~4 배�
 
 ## 실행
 
-저장소 루트에서 PowerShell로 로컬 서버를 시작합니다.
+스튜디오는 GitHub Pages에 올라가 있습니다. `tools/art_studio`가 바뀌어 푸시되면 [art-studio-pages.yml](../.github/workflows/art-studio-pages.yml) 워크플로가 자동으로 다시 배포합니다. 저장소에서 처음 한 번은 **Settings → Pages → Build and deployment → Source**를 **GitHub Actions**로 설정해야 합니다. Web MIDI는 보안 주소에서만 동작하므로 HTTPS인 Pages 주소에서 바로 기기에 연결할 수 있습니다.
+
+로컬에서 고치며 확인할 때는 저장소 루트에서 PowerShell로 서버를 시작합니다.
 
 ```powershell
 python -m http.server 8766 --bind 127.0.0.1 --directory tools/art_studio
 ```
 
-1. Chrome에서 [이미지 스튜디오](http://127.0.0.1:8766/)를 엽니다.
+1. Chrome 또는 Edge에서 GitHub Pages 주소나 [로컬 스튜디오](http://127.0.0.1:8766/)를 엽니다.
 2. `1.0.10-art-studio` 또는 이미지 스튜디오를 지원하는 펌웨어를 실행 중인 Nexfoot 한 대를 USB로 연결합니다.
 3. **기기 연결**을 누르고 Chrome에서 MIDI 기기와 SysEx 메시지 사용을 허용합니다. 스튜디오가 기기에 저장된 이미지를 불러옵니다.
-4. 편집할 위치와 파일을 선택합니다. **첫 MIDI 화면 미리보기**에서 압축된 이미지가 배너, 메인 배경, 스위치에 적용된 모습을 함께 봅니다. **화면 예시**에서 MIDI 또는 GTX를, **스타일**에서 AUTO, MINIMAL, CLASSIC, CLEAR를 선택할 수 있습니다. CLEAR에서는 카드 가운데의 TYPE이나 값 뒤로 이미지가 그대로 보입니다. 기기에 적용할 스타일은 기기의 THEME 페이지에서 고릅니다. 라벨과 노브 값은 예시이며, 선택한 이미지의 해상도·프레임 수·용량과 전체 남은 용량이 아래에 표시됩니다.
+4. 편집할 위치를 고르고 이미지를 끌어 놓거나 눌러서 선택합니다. **첫 MIDI 화면 미리보기**에서 압축된 이미지가 배너, 메인 배경, 스위치에 적용된 모습을 함께 봅니다. **화면 예시**에서 MIDI 또는 GTX를, **스타일**에서 AUTO, MINIMAL, CLASSIC, CLEAR를 선택할 수 있습니다. CLEAR에서는 카드 가운데의 TYPE이나 값 뒤로 이미지가 그대로 보입니다. 기기에 적용할 스타일은 기기의 THEME 페이지에서 고릅니다. 라벨과 노브 값은 예시이며, 선택한 이미지의 해상도·프레임 수·용량과 전체 남은 용량이 아래에 표시됩니다.
 5. **변경 내용 업로드**를 누르면 변경사항이 저장되고 첫 MIDI 화면에 적용됩니다. 기존 이미지를 지우려면 해당 위치에서 **이 이미지 지우기**를 누른 뒤 업로드합니다.
 
 ## 이미지 크기와 저장 공간
