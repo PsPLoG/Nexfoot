@@ -416,6 +416,8 @@ int sim_studio_frame(const char *mode, const char *style, const char *art, u8 ba
     else if (strcmp(art, "base") && !sim_import_art(art)) return 0;
 
     theme(0, 0, 0, 0, 0, 0, theme_style, MD400_THEME_BRIGHT_MAX);
+    /* Image Studio draws the main-screen title itself: keep the label blank. */
+    md400_display_title_set(" ");
     perform();
     if (!background) {
         md400_display_background_set(0);
@@ -424,8 +426,15 @@ int sim_studio_frame(const char *mode, const char *style, const char *art, u8 ba
     return 1;
 }
 
+static void s_custom_title(void)
+{
+    md400_display_title_set("Nexfoot");
+    s_perform_gt1000();
+}
+
 const sim_scenario_t sim_scenarios[] = {
     {"boot_animation", "Boot animation, 400 ms in", s_boot_animation},
+    {"custom_title", "Main screen title NEXFOOT instead of MIDI", s_custom_title},
     {"perform", "Perform mode, CC/PB assignments, BLE connected", s_perform},
     {"perform_gt1000", "Perform mode with GT-1000 parameters", s_perform_gt1000},
     {"pedal_mode", "Pedal foot mode, page 1", s_pedal_mode},

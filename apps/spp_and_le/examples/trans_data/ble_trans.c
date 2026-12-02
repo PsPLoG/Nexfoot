@@ -43,6 +43,7 @@
 #include "os/os_error.h"
 #include "system/fs/fs.h"
 #include "md400_display.h"
+#include "md400_vm_ids.h"
 #include "md400_ms32.h"
 #include "md400_preset_storage.h"
 #include "md400_flash_store.h"
@@ -642,11 +643,7 @@ u16 trans_comm_connected_handle_get(void)
  * The user toggles BLE from the edit preset page (encoder 2). The setting is
  * stored in VM id 104 and applied at bt_ble_init. The top-bar "BT" indicator
  * shows: off = gray, on/advertising = 1Hz blink, connected = solid. */
-#define MD400_VM_BT_ENABLE_ID  104
-#define MD400_VM_PEDAL_MODE_ID 105
-#define MD400_VM_PEDAL_CAL_ID  106
-#define MD400_VM_THEME_ID      107
-#define MD400_VM_BACKGROUND_ID 108
+/* VM record ids: md400_vm_ids.h (checked against the SDK before each build). */
 
 enum {
     MD400_PEDAL_MODE_EXP = 0,
@@ -751,6 +748,16 @@ static void md400_theme_load(void)
     }
     md400_display_theme_set(&md400_theme_state);
     md400_display_background_set(md400_theme_background);
+    {
+        /* "MD4N" + title zero padded to MD400_DISPLAY_TITLE_MAX. */
+        char title[4 + MD400_DISPLAY_TITLE_MAX + 1];
+
+        if (syscfg_read(MD400_VM_TITLE_ID, title, sizeof(title) - 1) ==
+                (int)(sizeof(title) - 1) && !memcmp(title, "MD4N", 4)) {
+            title[sizeof(title) - 1] = 0;
+            md400_display_title_set(title + 4);
+        }
+    }
 }
 
 static void md400_theme_save_now(u8 dirty)
@@ -2232,6 +2239,8 @@ enum {
     MD400_NB_CMD_ART_WRITE     = 0x64,
     MD400_NB_CMD_ART_COMMIT    = 0x65,
     MD400_NB_CMD_ART_PAGES     = 0x66,  /* free 128-byte allocator pages: now, minimum */
+    MD400_NB_CMD_TITLE_GET     = 0x67,  /* main-screen title shown instead of MIDI */
+    MD400_NB_CMD_TITLE_SET     = 0x68,  /* payload: 0..8 printable ASCII bytes */
     MD400_NB_CMD_WDT_TEST       = 0x7C,  /* debug build only: force watchdog reset */
     MD400_NB_CMD_DETACH_WEB     = 0x7D,
     MD400_NB_CMD_DETACH_UPDATE  = 0x7E,
@@ -2289,8 +2298,6 @@ enum {
 #define MD400_PEDAL_STORE_VERSION_V2 2
 #define MD400_PEDAL_STORE_VERSION_V1 1
 #define MD400_PEDAL_HEADER_VERSION  1
-#define MD400_VM_PEDAL_BANK_FIRST_ID 128
-#define MD400_VM_PEDAL_BANK_HEADER_ID 188
 #define MD400_PRESET_LABEL_LEN      8
 #define MD400_PLAY_LABEL_LEN        MD400_DISPLAY_PLAY_LABEL_LEN
 #define MD400_ENCODER_COUNT         4
@@ -2311,22 +2318,6 @@ enum {
 #define MD400_PRESET_STORE_VERSION_V4 4
 #define MD400_PRESET_STORE_VERSION_V3 3
 #define MD400_ENCODER_PRESS_CC_BASE 65
-#define MD400_VM_LEGACY_STORE_ID    41
-#define MD400_VM_LEGACY_STORE_ID_B  42
-/* 61-127 is the JieLi SDK reserved range (BLE remote DB, BT name/MAC, ...).
- * Labels/templates used to sit at 43/63/83 and collided with those items.
- * Never probe those legacy ranges: even a read can make the SDK interpret a
- * BLE item as one of our large records. New IDs stay in the 128-255 app range,
- * after the pedal bank block. */
-#define MD400_VM_PLAY_LABEL_FIRST_ID 189
-#define MD400_VM_SYSEX_TEMPLATE_FIRST_ID 209
-#define MD400_VM_CUSTOM_TEMPLATE_FIRST_ID 229
-#define MD400_VM_PRESET_HEADER_ID   15
-#define MD400_VM_PRESET_HEADER_ID_B 16
-/* Retained flag (survives cpu_reset via flash) that requests the next boot enter
- * the minimal OTA mode. 103 is OTA, 104 is BT enable, 105 is pedal mode,
- * and 106 is pedal calibration. */
-#define MD400_VM_OTA_FLAG_ID        103
 #define MD400_EDIT_KEY_PIN          IO_PORTA_02
 #define MD400_EDIT_KEY_SCAN_MS      10
 #define MD400_EDIT_KEY_DEBOUNCE_MS  30
@@ -2978,13 +2969,18 @@ static const u8 md400_custom_template_magic[4] = {'M', 'D', '4', 'C'};
 static const u8 md400_pedal_bank_magic[4] = {'N', 'F', 'P', 'A'};
 static const u8 md400_pedal_bank_header_magic[4] = {'N', 'F', 'P', 'H'};
 static const u16 md400_group_vm_id[2][MD400_PRESET_GROUP_COUNT] = {
-    {19, 20, 21, 32, 33},
-    {34, 35, 37, 38, 39},
+    {MD400_VM_GROUP_IDS_A},
+    {MD400_VM_GROUP_IDS_B},
 };
 static const u16 md400_preset_record_vm_id[MD400_PRESET_COUNT] = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-    11, 12, 13, 14, 17, 18, 22, 23, 24, 25,
+    MD400_VM_PRESET_RECORD_IDS
 };
+/* The id ranges in md400_vm_ids.h must cover every record these tables index. */
+typedef char md400_vm_pedal_bank_fits[(MD400_PRESET_COUNT * MD400_PEDAL_RECORDS_PER_PRESET ==
+                                       MD400_VM_PEDAL_BANK_COUNT) ? 1 : -1];
+typedef char md400_vm_preset_ranges_fit[(MD400_PRESET_COUNT == MD400_VM_PLAY_LABEL_COUNT &&
+                                         MD400_PRESET_COUNT == MD400_VM_SYSEX_TEMPLATE_COUNT &&
+                                         MD400_PRESET_COUNT == MD400_VM_CUSTOM_TEMPLATE_COUNT) ? 1 : -1];
 static md400_preset_store_t md400_store;
 /* Load-path scratch: the legacy full-store image and the per-version group
  * record A/B pairs are only used in mutually exclusive branches of the store
@@ -3045,7 +3041,6 @@ typedef struct {
     u8 name[MD400_PRESET_COUNT][MD400_PRESET_LABEL_LEN];
     u8 checksum;
 } md400_pedal_names_t;
-#define MD400_VM_PEDAL_NAMES_ID 249
 static md400_pedal_names_t md400_pedal_names, md400_pedal_names_verify;
 static u8 md400_pedal_names_dirty;
 static md400_pedal_bank_header_t md400_pedal_bank_header;
@@ -7345,10 +7340,10 @@ static u8 md400_daw_app_command(const u8 *payload, u8 len, u8 *reply, u8 *reply_
     if (len == sizeof(app)) {
         memcpy(&app, payload, sizeof(app));
         if (!md400_daw_app_valid(&app, host)) return MD400_NB_STATUS_BAD_VALUE;
-        if (syscfg_write(249 + host, &app, sizeof(app)) != sizeof(app))
+        if (syscfg_write(MD400_VM_DAW_APP_FIRST_ID - 1 + host, &app, sizeof(app)) != sizeof(app))
             return MD400_NB_STATUS_FLASH_ERROR;
     }
-    result = syscfg_read(249 + host, &app, sizeof(app));
+    result = syscfg_read(MD400_VM_DAW_APP_FIRST_ID - 1 + host, &app, sizeof(app));
     if (result == MD400_FS_NOT_FOUND && len == 1) {
         reply[0] = 0;
         *reply_len = 1;
@@ -7665,7 +7660,7 @@ static u8 md400_daw_nb_mode(const u8 *payload, u8 payload_len, u8 *reply, u8 *re
             /* Keep generic SDK controllers compatible. */
             struct md400_daw_app generic = {1, 0, 1, 0, 16, 20, 24, 28, 44, "DAW"};
             next = generic;
-        } else if (host > 2 || syscfg_read(249 + host, &next, sizeof(next)) != sizeof(next)
+        } else if (host > 2 || syscfg_read(MD400_VM_DAW_APP_FIRST_ID - 1 + host, &next, sizeof(next)) != sizeof(next)
                    || !md400_daw_app_valid(&next, host)) return MD400_NB_STATUS_UNSUPPORTED;
         active_app = next;
         md400_display_daw_app_name(next.title);
@@ -14401,6 +14396,34 @@ static u8 md400_nb_art(u8 cmd, const u8 *p, u8 length, u8 *reply, u8 *reply_len)
         if (!md400_art_commit(hash)) return MD400_NB_STATUS_FLASH_ERROR;
         md400_display_art_changed();
         break;
+    case MD400_NB_CMD_TITLE_GET:
+        {
+        const char *title = md400_display_title();
+
+        if (length) return MD400_NB_STATUS_BAD_LENGTH;
+        for (n = 0; title[n]; n++) reply[n] = (u8)title[n];
+        *reply_len = n;
+        }
+        break;
+    case MD400_NB_CMD_TITLE_SET:
+        {
+        char record[4 + MD400_DISPLAY_TITLE_MAX] = {'M', 'D', '4', 'N'};
+        char shown[MD400_DISPLAY_TITLE_MAX + 1];
+
+        if (length > MD400_DISPLAY_TITLE_MAX) return MD400_NB_STATUS_BAD_LENGTH;
+        for (i = 0; i < length; i++) {
+            /* The top bar font: A-Z, 0-9, space and its punctuation set. */
+            if (p[i] < 0x20 || p[i] > 0x7e) return MD400_NB_STATUS_BAD_VALUE;
+            record[4 + i] = (char)p[i];
+            shown[i] = (char)p[i];
+        }
+        shown[length] = 0;
+        /* Fixed-size record, zero padded: VM reads must ask for the stored size. */
+        if (syscfg_write(MD400_VM_TITLE_ID, record, sizeof(record)) != sizeof(record))
+            return MD400_NB_STATUS_FLASH_ERROR;
+        md400_display_title_set(shown);
+        }
+        break;
     case MD400_NB_CMD_ART_PAGES:
         {
         u16 pages[2];
@@ -14478,6 +14501,8 @@ static void md400_nb_sysex_handle(const u8 *sysex, u16 len)
     case MD400_NB_CMD_ART_WRITE:
     case MD400_NB_CMD_ART_COMMIT:
     case MD400_NB_CMD_ART_PAGES:
+    case MD400_NB_CMD_TITLE_GET:
+    case MD400_NB_CMD_TITLE_SET:
         status = md400_nb_art(cmd, payload, payload_len, reply, &reply_len);
         break;
     case MD400_NB_CMD_VIEW_SNAPSHOT:

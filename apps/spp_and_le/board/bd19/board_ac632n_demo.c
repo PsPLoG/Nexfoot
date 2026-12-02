@@ -725,8 +725,9 @@ static u8 md400_board_reset_is_cold_poweron(u32 rst)
 /* JL clears normal/non-volatile RAM, PMU soft flags, and the P11 mailboxes on
  * this watchdog path. The VM is initialized before app_main(), and this boot
  * gate runs on app_core (the same safe owner used by product persistence), so
- * reserve one user VM ID for the consecutive-reset guard. */
-#define MD400_VM_WDT_BOOT_GUARD_ID       249
+ * reserve one user VM ID for the consecutive-reset guard
+ * (MD400_VM_WDT_BOOT_GUARD_ID, SDK store). */
+#include "../../examples/trans_data/md400_vm_ids.h"
 #define MD400_WDT_VM_RECORD_VERSION      1
 
 typedef struct {

@@ -106,6 +106,10 @@ typedef struct {
 } md400_theme_t;
 void md400_display_theme_set(const md400_theme_t *theme);
 void md400_display_background_set(u8 enabled);
+/* Main-screen title shown instead of "MIDI" (uppercased, empty = "MIDI"). */
+#define MD400_DISPLAY_TITLE_MAX 8
+void md400_display_title_set(const char *title);
+const char *md400_display_title(void);
 u8 md400_display_theme_color_count(void);
 /* Theme settings page roles: TARGET, COLOR (of that target), STYLE, LIGHT. */
 #define MD400_DISPLAY_ROLE_THEME_TARGET 0x50

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from nexfoot_package import RECOVERY_SHA256, ROOT, SDK_COMMIT, digest, load_package, write_package
 from nexfoot_paths import WORKSPACE, SDK, STAGE
+from vm_id_check import run_checks as vm_id_checks
 
 
 def run(command, *, cwd=ROOT, env=None):
@@ -143,6 +144,7 @@ def build(args):
         container_id = None
         compiler_hash = digest(compiler.read_bytes())
     bootstrap()
+    require_vm_ids()
     prepare_stage()
     target = STAGE / "apps/spp_and_le/board/bd19"
     # Explicit targets skip 'all' and its inherited programmer post-script.
@@ -182,6 +184,15 @@ def build(args):
     print(json.dumps({"package": str(out), **manifest}, indent=2))
 
 
+def require_vm_ids():
+    # VM ids are checked against the pinned SDK headers before compiling: a
+    # collision (like the title on 109, the SDK's VM_BLE_LOCAL_INFO) builds
+    # fine and only shows on the device after a reboot.
+    errors, _ = vm_id_checks(ROOT, SDK)
+    if errors:
+        raise ValueError("VM id check failed (tools/vm_id_check.py):\n  " + "\n  ".join(errors))
+
+
 def check():
     # Basic local tool/policy validation has no private test-suite dependency.
     for path in (ROOT / "tools").glob("*.py"):
@@ -193,6 +204,8 @@ def check():
         raise ValueError("recovery pin does not match community package policy")
     if digest((ROOT / "recovery/uboot_recovery.boot").read_bytes()) != RECOVERY_SHA256:
         raise ValueError("recovery artifact hash mismatch")
+    if SDK.is_dir():
+        require_vm_ids()
     print("Build/update tool syntax and recovery policy verified.")
 
 

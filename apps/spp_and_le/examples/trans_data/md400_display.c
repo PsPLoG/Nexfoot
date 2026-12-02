@@ -2830,9 +2830,14 @@ static u8 md400_display_append_pedal_page(char *out, u8 len, u8 max_len)
     return len;
 }
 
+/* Custom main-screen title in place of "MIDI"; empty restores "MIDI". At most
+ * MD400_DISPLAY_TITLE_MAX characters so it ends left of the animated banner. */
+static char md400_custom_title[MD400_DISPLAY_TITLE_MAX + 1];
+
 static void md400_display_top_bar_label(char *out, u8 max_len)
 {
-    const char *suffix = md400_foot_mode_pedal ? "PEDAL" : "MIDI";
+    const char *suffix = md400_foot_mode_pedal ? "PEDAL" :
+                         md400_custom_title[0] ? md400_custom_title : "MIDI";
     u8 len = 0;
     u8 i;
     u8 subject;
@@ -6068,6 +6073,29 @@ void md400_display_background_set(u8 enabled)
         }
     }
     local_irq_enable();
+}
+
+void md400_display_title_set(const char *title)
+{
+    char next[MD400_DISPLAY_TITLE_MAX + 1];
+    u8 i;
+
+    for (i = 0; title && title[i] && i < MD400_DISPLAY_TITLE_MAX; i++) {
+        char c = title[i];
+        next[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    }
+    next[i] = 0;
+    local_irq_disable();
+    if (memcmp(next, md400_custom_title, i + 1)) {
+        memcpy(md400_custom_title, next, sizeof(next));
+        md400_top_bar_dirty = 1;
+    }
+    local_irq_enable();
+}
+
+const char *md400_display_title(void)
+{
+    return md400_custom_title;
 }
 
 void md400_display_test_init(void)

@@ -2,6 +2,7 @@
 #include "system/includes.h"
 #include "md400_preset_storage.h"
 #include "md400_flash_store.h"
+#include "md400_vm_ids.h"
 /* Release builds compile printf/log calls out (see include_lib/system/debug.h). */
 #include "system/debug.h"
 
@@ -53,10 +54,15 @@ static int erase_flash(uint32_t at)
 }
 static const md400_fs_io io = {read_flash, program_flash, erase_flash};
 
+/* Routing lives in md400_vm_ids.h next to the ids it routes. */
 static int preset_id(u16 id)
 {
-    return (id >= 1 && id <= 18) || (id >= 22 && id <= 25) ||
-           (id >= 128 && id <= 249);
+    return MD400_VM_JOURNAL_MIGRATED(id);
+}
+
+static int journal_only_id(u16 id)
+{
+    return MD400_VM_JOURNAL_ONLY(id);
 }
 
 static u32 content_hash(const void *data, u16 len)
@@ -85,11 +91,11 @@ int md400_preset_storage_init(void *scratch, u16 capacity)
      * SDK globals once, then reboot because user_cfg already cached the MAC
      * and pairing settings before app_main. The durable completion marker
      * prevents later firmware updates from restoring stale settings. */
-    r = md400_fs_get(&store, 254, scratch, capacity);
+    r = md400_fs_get(&store, MD400_VM_JOURNAL_MIGRATION_ID, scratch, capacity);
     if (r == 4 && !memcmp(scratch, "MIG1", 4) &&
-        md400_fs_get(&store, 255, scratch, capacity) == MD400_FS_NOT_FOUND) {
-        for (id = 1; id < 254; id++) {
-            if (preset_id(id)) continue;
+        md400_fs_get(&store, MD400_VM_JOURNAL_MIGRATED_ID, scratch, capacity) == MD400_FS_NOT_FOUND) {
+        for (id = 1; id < MD400_VM_JOURNAL_MIGRATION_ID; id++) {
+            if (preset_id(id) || journal_only_id(id)) continue;
             length = md400_fs_get(&store, id, scratch, capacity);
             if (length == MD400_FS_NOT_FOUND) continue;
             if (length < 0) { ready = length; return length; }
@@ -101,13 +107,14 @@ int md400_preset_storage_init(void *scratch, u16 capacity)
                 return ready;
             }
         }
-        if (md400_fs_put(&store, 255, "MIG1", 4) != 4) {
+        if (md400_fs_put(&store, MD400_VM_JOURNAL_MIGRATED_ID, "MIG1", 4) != 4) {
             ready = MD400_FS_IO;
             return ready;
         }
         restart = 1;
     }
-    for (id = 1; id <= 248; id++) {
+    /* Stops below the pedal names: SDK 249 is the WDT boot guard, not old names. */
+    for (id = 1; id < MD400_VM_PEDAL_NAMES_ID; id++) {
         if (!preset_id(id)) continue;
         r = md400_fs_get(&store, id, scratch, capacity);
         if (r == MD400_FS_NOT_FOUND) {
@@ -129,7 +136,7 @@ int md400_preset_storage_read(u16 id, void *data, u16 len)
 {
     int r, attempt;
     u32 epoch;
-    if (id == 250 || id == 251) {
+    if (journal_only_id(id)) {
         if (ready <= 0) return MD400_FS_IO;
         return md400_fs_get(&store, id, data, len);
     }
@@ -151,7 +158,7 @@ int md400_preset_storage_read(u16 id, void *data, u16 len)
 int md400_preset_storage_write(u16 id, void *data, u16 len)
 {
     int r;
-    if (!preset_id(id) && id != 250 && id != 251) return syscfg_write(id, data, len);
+    if (!preset_id(id) && !journal_only_id(id)) return syscfg_write(id, data, len);
     if (ready <= 0) return ready ? ready : MD400_FS_IO;
     os_mutex_pend(&lock, 0);
     write_epoch++;

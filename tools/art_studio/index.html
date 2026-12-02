@@ -64,11 +64,20 @@
         </label>
         <p class="hint">해상도와 색상 수를 낮추면 용량이 줄어요. 이미지는 화면 비율에 맞게 가운데를 잘라 써요.</p>
       </section>
+
+      <section class="card" aria-labelledby="titleTitle">
+        <h2 id="titleTitle"><span class="step">4</span>메인 화면 제목</h2>
+        <label class="title-field">
+          <span>왼쪽 위 <b>MIDI</b> 대신 표시할 글자</span>
+          <input id="title" type="text" maxlength="8" placeholder="MIDI" autocomplete="off" spellcheck="false">
+        </label>
+        <p class="hint" id="titleHelp">영문(대문자로 표시), 숫자, 공백과 <code>- / . : + % # ! ( ) _ = * ' , ? &amp;</code>, 최대 8자. 비우면 MIDI로 돌아가요.</p>
+      </section>
     </div>
 
     <section class="card preview" aria-labelledby="previewTitle">
       <div class="preview-head">
-        <h2 id="previewTitle"><span class="step">4</span>미리보기와 업로드</h2>
+        <h2 id="previewTitle"><span class="step">5</span>미리보기와 업로드</h2>
         <div class="segmented">
           <label>화면<select id="previewMode"><option value="0">MIDI</option><option value="1" selected>GTX</option></select></label>
           <label>스타일<select id="previewStyle"><option value="0">AUTO</option><option value="1">MINIMAL</option><option value="2">CLASSIC</option><option value="3">CLEAR</option></select></label>

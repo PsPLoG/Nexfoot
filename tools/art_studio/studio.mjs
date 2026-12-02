@@ -1,15 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 import {capacity, fullHeight, slots, word, u14, hash, packMidi, unpackMidi, bundle, unpackBundle,
         encodeAsset, decodeAsset} from './codec.mjs';
+import {font5x7} from './font.mjs';
 
 const $ = id => document.getElementById(id);
 const prefix = [0x7d, 0x4e, 0x42, 1];
-const commands = {info: 0x61, read: 0x62, begin: 0x63, write: 0x64, commit: 0x65};
+const commands = {info: 0x61, read: 0x62, begin: 0x63, write: 0x64, commit: 0x65,
+                  titleGet: 0x67, titleSet: 0x68};
+const titleMax = 8;
 const errors = {1: '체크섬 오류', 2: '전송 길이 오류', 3: '잘못된 값', 4: '이 펌웨어는 이미지 업로드를 지원하지 않아요', 5: '기기 사용 중'};
 let selected = 0, limit = capacity, stored = slots.map(() => null), drafts = new Map();
 const latestFormat = 3;
 let format = latestFormat, preferHeader = false;
 let midi, session, busy = false, timer;
+// storedTitle: null = firmware without title support (or not connected yet).
+let storedTitle = null, titleSupported = false;
 const lcdTemplate = new Image();
 const previewStyle = $('previewStyle');
 const files = new Map();
@@ -18,6 +23,9 @@ const bytesLabel = value => new Intl.NumberFormat('ko-KR').format(value) + ' B';
 const checksum = bytes => -bytes.reduce((sum,b) => sum+b, 0) & 127;
 const from14 = (bytes, i) => bytes[i] | bytes[i+1] << 7;
 const includesHeader = bytes => bytes && bytes[2] * slots[1].width === fullHeight * (word(bytes, 0) & 4095);
+const cleanTitle = text => [...text.toUpperCase()].filter(c => c in font5x7).join('').slice(0, titleMax).trimEnd();
+const draftTitle = () => cleanTitle($('title').value);
+const titleChanged = () => titleSupported && draftTitle() !== storedTitle;
 const needsNewFirmware = (bytes, i) => bytes && ((bytes[1] & 240) || (i === 1 && includesHeader(bytes)));
 
 function status(message, error = false) {
@@ -67,7 +75,12 @@ function controls() {
   $('device').classList.toggle('connected', !!session);
   $('connect').textContent = session ? '다시 연결' : '기기 연결';
   $('connect').disabled = busy;
-  $('upload').disabled = busy || !session || !drafts.size || size > limit || requiresUpdate;
+  const artReady = drafts.size && size <= limit && !requiresUpdate;
+  $('upload').disabled = busy || !session || !(artReady || (titleChanged() && !drafts.size));
+  $('title').disabled = busy || (!!session && !titleSupported);
+  $('titleHelp').textContent = session && !titleSupported ?
+      '이 펌웨어는 제목 변경을 지원하지 않아요. 펌웨어를 업데이트해 주세요.' :
+      "영문(대문자로 표시), 숫자, 공백과 - / . : + % # ! ( ) _ = * ' , ? &, 최대 8자. 비우면 MIDI로 돌아가요.";
   $('remove').disabled = busy || !assets[selected];
   $('undo').disabled = busy || !drafts.has(selected);
   for (const id of ['file','scale','colors','frames']) $(id).disabled = busy;
@@ -146,6 +159,22 @@ function preview() {
     }
     showBanner(0);
   }
+
+  // Main-screen title, drawn like md400_lcd_draw_font_text (5x7 font, scale 2).
+  // Firmware ink: black on a light top bar, white otherwise (luma of RGB565).
+  // The template's label area is blank, so its top-left pixel is the bar colour.
+  {
+    const probe = document.createElement('canvas').getContext('2d');
+    probe.drawImage(lcdTemplate, 2, sourceY + 2, 1, 1, 0, 0, 1, 1);
+    const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+    ctx.fillStyle = (r >> 3) * 2 + (g >> 2) * 2 + (b >> 3) > 120 ? '#000' : '#fff';
+    [...(draftTitle() || 'MIDI')].forEach((ch, i) => {
+      (font5x7[ch] || []).forEach((bits, row) => {
+        for (let col = 0; col < 5; col++)
+          if (bits & (16 >> col)) ctx.fillRect(8 + i * 12 + col * 2, 7 + row * 2, 2, 2);
+      });
+    });
+  }
 }
 
 async function run(action) {
@@ -198,6 +227,15 @@ $('connect').addEventListener('click', () => run(async () => {
   }
   stored = assets;
   format = info[0];
+  try {
+    const title = await candidate.request(commands.titleGet);
+    storedTitle = String.fromCharCode(...title);
+    titleSupported = true;
+    if (!$('title').dataset.edited) $('title').value = storedTitle;
+  } catch {
+    storedTitle = null;
+    titleSupported = false;
+  }
   if (!drafts.has(1)) preferHeader = !!includesHeader(stored[1]);
   if (format < 2 && $('colors').value === '32') $('colors').value = '16';
   limit = newLimit;
@@ -301,9 +339,24 @@ $('undo').addEventListener('click', () => {
   controls();
   status('이 위치의 변경을 취소했어요.');
 });
+async function uploadTitle(device) {
+  const title = draftTitle();
+  status('메인 화면 제목 저장 중…');
+  await device.request(commands.titleSet, [...title].map(c => c.charCodeAt(0)), 4000);
+  storedTitle = title;
+  $('title').value = title;
+}
+
 $('upload').addEventListener('click', () => run(async () => {
   const device = session, assets = current(), data = bundle(assets);
-  if (!device || data.length > limit) return;
+  if (!device) return;
+  if (!drafts.size) {
+    if (!titleChanged()) return;
+    await uploadTitle(device);
+    status('업로드 완료 · 메인 화면 제목이 바뀌었어요.');
+    return;
+  }
+  if (data.length > limit) return;
   status('이미지 저장을 준비하는 중…');
   await device.request(commands.begin,u14(data.length),6000);
   for (let offset = 0; offset < data.length; offset += 42) {
@@ -314,6 +367,7 @@ $('upload').addEventListener('click', () => run(async () => {
   await device.request(commands.commit,hash(data),6000);
   stored = assets;
   drafts.clear();
+  if (titleChanged()) await uploadTitle(device);
   status('업로드 완료 · 첫 MIDI 화면에 적용됐어요.');
 }));
 
@@ -328,6 +382,12 @@ slots.forEach(({name}, i) => {
 controls();
 $('previewMode').addEventListener('change', preview);
 previewStyle.addEventListener('change', preview);
+$('title').addEventListener('input', () => {
+  $('title').dataset.edited = '1';
+  preview();
+  controls();
+});
+$('title').addEventListener('change', () => { $('title').value = draftTitle(); });
 lcdTemplate.addEventListener('load', preview);
 lcdTemplate.addEventListener('error', () => {
   $('preview').hidden = true;
